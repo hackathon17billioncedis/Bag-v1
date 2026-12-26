@@ -9,7 +9,6 @@ export type ModelOption = {
 const MODEL_ID_ALIASES: Record<string, string> = {
   'meta-llama/llama-3.1-8b-instruct:free': 'meta-llama/llama-3.1-8b-instruct',
   'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning': 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
-  'nvidia/nemotron-3-ultra-550b-a55b': 'nvidia/nemotron-3-ultra-550b-a55b:free',
   'nvidia/nemotron-3.5-lightning': 'nvidia/nemotron-3.5-lightning:free',
   'nvidia/nemotron-3.5-lightning:free': 'nvidia/nemotron-3.5-lightning:free',
 }
@@ -39,13 +38,6 @@ Avoid overexplaining unless the user asks for detail.`
 
 export const MODEL_OPTIONS: ModelOption[] = [
   {
-    id: 'stealth/crouton-alpha',
-    label: 'Stealth Crouton Alpha (Free)',
-    category: 'OpenRouter',
-    description: 'Free stealth model via OpenRouter — verified live 2026-11-08.',
-    bestFor: 'Advanced reasoning & coding',
-  },
-  {
     id: 'openrouter/free',
     label: 'OpenRouter Free Router',
     category: 'OpenRouter',
@@ -53,39 +45,18 @@ export const MODEL_OPTIONS: ModelOption[] = [
     bestFor: 'Always-available free chat',
   },
   {
-    id: 'cohere/north-mini-code:free',
-    label: 'Cohere North Mini Code (Free)',
-    category: 'OpenRouter',
-    description: 'Free Cohere code model via OpenRouter — verified live 2026-11-08.',
-    bestFor: 'Coding & office tasks',
-  },
-  {
-    id: 'dots-studio/dots-3-note-preview:free',
-    label: 'Dots 3 Note Preview (Free)',
-    category: 'OpenRouter',
-    description: 'Free Dots note model via OpenRouter — verified live 2026-11-08.',
-    bestFor: 'Summarizing & general chat',
-  },
-  {
-    id: 'liquid/lfm-2.5-2.6b:free',
-    label: 'Liquid LFM 2.5 2.6B (Free)',
-    category: 'OpenRouter',
-    description: 'Free lightweight Liquid model via OpenRouter — verified live 2026-11-08.',
-    bestFor: 'Fast general chat',
-  },
-  {
-    id: 'recursive/flint-v1.0:free',
-    label: 'Recursive Flint v1.0 (Free)',
+    id: 'recursive/flint-v1.1:free',
+    label: 'Recursive Flint v1.1 (Free)',
     category: 'OpenRouter',
     description: 'Free Flint model via OpenRouter — verified live 2026-11-08.',
     bestFor: 'General chat & reasoning',
   },
   {
-    id: 'xingchen-agi/xing4.0-29b-a4b:free',
-    label: 'Xing 4.0 29B A4B (Free)',
+    id: 'liquid/lfm-3-1.7b:free',
+    label: 'Liquid LFM 3 1.7B (Free)',
     category: 'OpenRouter',
-    description: 'Free Xing MoE via OpenRouter — verified live 2026-11-08.',
-    bestFor: 'Reasoning & general chat',
+    description: 'Free lightweight Liquid model via OpenRouter — verified live 2026-12-26.',
+    bestFor: 'Fast general chat',
   },
   {
     id: 'meta-llama/llama-3.1-8b-instruct',
@@ -100,13 +71,6 @@ export const MODEL_OPTIONS: ModelOption[] = [
     category: 'NVIDIA',
     description: 'Free Nemotron Nano reasoning via OpenRouter — verified.',
     bestFor: 'Reasoning & coding',
-  },
-  {
-    id: 'nvidia/nemotron-3-ultra-550b-a55b:free',
-    label: 'Nemotron 3 Ultra 550B (Free)',
-    category: 'NVIDIA',
-    description: 'Free Nemotron Ultra 1M ctx via OpenRouter — verified.',
-    bestFor: 'Maximum reasoning',
   },
   {
     id: 'nvidia/nemotron-3.5-lightning:free',
@@ -142,13 +106,6 @@ export const MODEL_OPTIONS: ModelOption[] = [
     category: 'Mistral',
     description: 'Newer Mistral instruction model.',
     bestFor: 'General assistant work',
-  },
-  {
-    id: 'qwen/qwen-2.5-7b-instruct',
-    label: 'Qwen 2.5 7B',
-    category: 'Qwen',
-    description: 'Reliable smaller Qwen model.',
-    bestFor: 'Fast general chat',
   },
   {
     id: 'qwen/qwen3-235b-a22b-2507',
