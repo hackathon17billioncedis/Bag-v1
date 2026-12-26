@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "url": "http://127.0.0.1:3100/",
         "title": "Bag-v1",
         "width": 1440,
         "height": 900,
