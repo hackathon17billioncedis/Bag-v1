@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { DEFAULT_MODEL, MODEL_OPTIONS, SYSTEM_PROMPT, normalizeModelId } from '@/lib/models'
 import { NVIDIA_BASE_URL, isNvidiaChatModel } from '@/lib/nvidia'
-import { appendConversationEntry } from '@/lib/persistence'
+import { appendConversationEntry, getUserSettings } from '@/lib/persistence'
 import { getSessionUserFromRequest } from '@/lib/auth'
 
 type ChatMessage = {
@@ -109,31 +109,42 @@ export async function POST(request: Request) {
       ]
     : messages
 
-  const isNvidia = isNvidiaChatModel(model)
+  // BYOK: signed-in users can bring their own provider keys (Settings).
+  const userSettings = sessionUser
+    ? (await getUserSettings(sessionUser.id)).settings
+    : {}
+  const customModel = userSettings.customModel?.trim() || ''
+  const effectiveModel = customModel && sessionUser ? customModel : model
+  const isNvidia = isNvidiaChatModel(effectiveModel)
+  const useOpenAI =
+    !isNvidia &&
+    (userSettings.apiProvider === 'openai' || effectiveModel.startsWith('openai/')) &&
+    Boolean(userSettings.apiKeyOpenAI?.trim())
 
-  if (isNvidia) {
-    const nvidiaKey = process.env.NVIDIA_API_KEY
-    if (!nvidiaKey) {
-      return NextResponse.json(
-        { error: 'NVIDIA_API_KEY is not configured.' },
-        { status: 500 },
-      )
-    }
-  } else {
-    const openRouterKey = process.env.OPENROUTER_API_KEY
-    if (!openRouterKey) {
-      return NextResponse.json(
-        { error: 'OPENROUTER_API_KEY is not configured.' },
-        { status: 500 },
-      )
-    }
+  const apiKey = isNvidia
+    ? userSettings.apiKeyNvidia?.trim() || process.env.NVIDIA_API_KEY
+    : useOpenAI
+      ? userSettings.apiKeyOpenAI?.trim()
+      : userSettings.apiKeyOpenRouter?.trim() || process.env.OPENROUTER_API_KEY
+
+  if (!apiKey) {
+    return NextResponse.json(
+      {
+        error: isNvidia
+          ? 'NVIDIA_API_KEY is not configured.'
+          : useOpenAI
+            ? 'OpenAI API key is not configured.'
+            : 'OPENROUTER_API_KEY is not configured.',
+      },
+      { status: 500 },
+    )
   }
 
   const siteUrl = process.env.SITE_URL ?? process.env.APP_URL ?? 'http://localhost:3000'
   const appName = process.env.APP_NAME ?? 'Bag-v1'
 
   const payload = {
-    model,
+    model: effectiveModel,
     messages: [
       {
         role: 'system',
@@ -145,19 +156,23 @@ export async function POST(request: Request) {
     ],
     temperature: 0.7,
     max_tokens: 1200,
-    ...(webSearchEnabled && !isNvidia
+    ...(webSearchEnabled && !isNvidia && !useOpenAI
       ? {
           tools: [{ type: 'openrouter:web_search' }],
         }
       : {}),
   }
 
-  const apiUrl = isNvidia ? `${NVIDIA_BASE_URL}/chat/completions` : OPENROUTER_URL
+  const apiUrl = isNvidia
+    ? `${NVIDIA_BASE_URL}/chat/completions`
+    : useOpenAI
+      ? 'https://api.openai.com/v1/chat/completions'
+      : OPENROUTER_URL
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${isNvidia ? process.env.NVIDIA_API_KEY : process.env.OPENROUTER_API_KEY}`,
+    Authorization: `Bearer ${apiKey}`,
     'Content-Type': 'application/json',
   }
-  if (!isNvidia) {
+  if (!isNvidia && !useOpenAI) {
     headers['HTTP-Referer'] = siteUrl
     headers['X-Title'] = appName
   }

@@ -2216,6 +2216,64 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             </div>
 
             <div className="settings-section">
+              <div className="settings-section-title">Your API keys (BYOK)</div>
+              <p className="helper" style={{ marginBottom: 12 }}>
+                Optional. If set, your key is used for your chats instead of the app key — Chat and Agent
+                mode. Stored in your account settings; never shown to other users.
+              </p>
+              <div className="settings-row">
+                <span className="settings-label">Provider for new chats</span>
+                <select
+                  className="settings-select"
+                  value={settings.apiProvider ?? 'openrouter'}
+                  onChange={(event) => void saveSetting('apiProvider', event.target.value)}
+                >
+                  <option value="openrouter">OpenRouter</option>
+                  <option value="openai">OpenAI</option>
+                </select>
+              </div>
+              {(
+                [
+                  ['apiKeyOpenRouter', 'OpenRouter API key'],
+                  ['apiKeyOpenAI', 'OpenAI API key'],
+                  ['apiKeyNvidia', 'NVIDIA API key'],
+                ] as const
+              ).map(([key, label]) => (
+                <div className="settings-row" key={key}>
+                  <span className="settings-label">{label}</span>
+                  <input
+                    className="settings-select"
+                    type="password"
+                    autoComplete="off"
+                    placeholder={settings[key] ? '•••••••• (saved)' : 'sk-…'}
+                    defaultValue={settings[key] ?? ''}
+                    key={`${key}-${settings[key] ?? ''}`}
+                    onBlur={(event) => {
+                      const value = event.target.value.trim()
+                      if (value && value !== settings[key]) void saveSetting(key, value)
+                    }}
+                  />
+                </div>
+              ))}
+              <div className="settings-row">
+                <span className="settings-label">Custom model ID</span>
+                <input
+                  className="settings-select"
+                  type="text"
+                  autoComplete="off"
+                  placeholder="e.g. openai/gpt-4o or gpt-4o-mini"
+                  defaultValue={settings.customModel ?? ''}
+                  key={`custom-${settings.customModel ?? ''}`}
+                  onBlur={(event) => {
+                    const value = event.target.value.trim()
+                    if (value !== (settings.customModel ?? '')) void saveSetting('customModel', value)
+                  }}
+                />
+              </div>
+              <p className="helper">Leave custom model empty to use the model picker above. Keys save when you click away.</p>
+            </div>
+
+            <div className="settings-section">
               <div className="settings-section-title">Export conversation</div>
               {isExporting ? (
                 <span className="helper">Preparing export…</span>
