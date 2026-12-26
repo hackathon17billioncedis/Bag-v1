@@ -11,6 +11,19 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 
 PORT = 8100
 MAX_ITERS = 50
+
+# Load Bag-v1/.env so server keys work when no BYOK key is provided.
+def _load_env():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in [os.path.join(here, "..", ".env"), os.path.join(os.getcwd(), ".env")]:
+        if os.path.exists(cand):
+            for line in open(cand, encoding="utf-8"):
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip())
+            break
+_load_env()
 VERSION = "1.0.0"
 UPDATE_REPO = "hackathon17billioncedis/Bag-v1"
 UPDATE_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
@@ -58,9 +71,20 @@ def call_model(provider, key, model, messages):
         return json.load(r)
 
 class Handler(BaseHTTPRequestHandler):
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
     def _json(self, obj, code=200):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self._cors()
         self.end_headers()
         self.wfile.write(json.dumps(obj).encode())
 
