@@ -49,3 +49,8 @@ __pycache__/
 venv/
 .venv/
 user_data/
+
+agent/__pycache__/
+desktop/tauri/target/
+desktop/tauri/gen/
+*.pyc

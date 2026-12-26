@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Bag-v1 Desktop</title>
+<style>
+:root{--bg:#0b0d10;--panel:#111418;--panel2:#161a20;--border:#262c36;--text:#f3f4f6;--muted:#9ca3af;--accent:#10a37f;--accent2:#8f79ff;--danger:#ef4444}
+*{box-sizing:border-box}body{margin:0;font:14px 'Segoe UI',system-ui;background:var(--bg);color:var(--text);height:100vh;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:16px;padding:12px 18px;border-bottom:1px solid var(--border);background:var(--panel)}
+.brand{font-weight:700;font-size:18px}.brand small{display:block;font-weight:400;color:var(--muted);font-size:11px}
+.seg{display:flex;background:var(--panel2);border:1px solid var(--border);border-radius:999px;padding:3px;margin-left:auto}
+.seg button{border:0;background:transparent;color:var(--muted);padding:7px 18px;border-radius:999px;cursor:pointer;font-weight:600}
+.seg button.on{background:var(--accent);color:#fff}.seg button.on.agent{background:var(--accent2)}
+main{flex:1;display:grid;grid-template-columns:250px 1fr;min-height:0}
+aside{border-right:1px solid var(--border);background:var(--panel);padding:14px;display:flex;flex-direction:column;gap:10px;overflow:auto}
+aside h3{margin:4px 0;font-size:11px;text-transform:uppercase;letter-spacing:.14em;color:var(--muted)}
+input,select,textarea{background:var(--panel2);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:9px 10px;width:100%}
+textarea{resize:vertical;min-height:70px}
+button.btn{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:10px 14px;cursor:pointer;font-weight:600}
+button.ghost{background:transparent;border:1px solid var(--border);color:var(--text)}
+button:disabled{opacity:.5;cursor:wait}
+#chat{overflow:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:82%;padding:10px 14px;border-radius:12px;white-space:pre-wrap;line-height:1.45}
+.msg.user{align-self:flex-end;background:#1d2b26}.msg.bot{align-self:flex-start;background:var(--panel2);border:1px solid var(--border)}
+.log{font:12px Consolas,monospace;color:#a5b4fc;background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px;white-space:pre-wrap;max-height:240px;overflow:auto}
+.composer{display:flex;gap:10px;padding:14px;border-top:1px solid var(--border);background:var(--panel)}
+.composer textarea{flex:1;min-height:44px}
+.hint{color:var(--muted);font-size:12px}.err{color:var(--danger)}
+.badge{font-size:11px;padding:2px 8px;border-radius:999px;background:var(--panel2);border:1px solid var(--border)}
+.hidden{display:none!important}
+</style></head>
+<body>
+<header>
+  <div class="brand">Bag-v1 <small>DESKTOP · local agent</small></div>
+  <span class="badge" id="agentStatus">agent: checking…</span>
+  <div class="seg">
+    <button id="tabChat" class="on">💬 Chat</button>
+    <button id="tabAgent">🤖 Agent</button>
+  </div>
+  <button class="btn ghost" id="btnSaveKeys">⚙ Keys</button>
+</header>
+<main>
+  <aside id="sideChat">
+    <h3>Chat (cloud, your key)</h3>
+    <label class="hint">Provider</label>
+    <select id="chatProvider"><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="nvidia">NVIDIA</option></select>
+    <label class="hint">Model</label>
+    <input id="chatModel" placeholder="meta-llama/llama-3.1-8b-instruct">
+    <p class="hint">Chat uses your BYOK key from Settings (stored only on this device). No account needed.</p>
+    <h3>Updates</h3>
+    <button class="btn ghost" id="btnUpdate">Check for updates</button>
+    <span class="hint" id="updateMsg"></span>
+  </aside>
+  <aside id="sideAgent" class="hidden">
+    <h3>Agent (local build)</h3>
+    <label class="hint">Workspace folder</label>
+    <input id="workspace" placeholder="C:\Users\Bag-5\Desktop\my-project">
+    <label class="hint">Provider</label>
+    <select id="agentProvider"><option value="openrouter">OpenRouter</option><option value="openai">OpenAI</option><option value="nvidia">NVIDIA</option></select>
+    <label class="hint">Agentic model</label>
+    <input id="agentModel" placeholder="nvidia/nemotron-3-super-120b-a12b:free">
+    <p class="hint">Agent mode = authorization. It reads/writes/runs in the workspace using your key. Stop anytime by closing.</p>
+    <h3>Tool log</h3>
+    <div class="log" id="log">idle — describe a task on the right →</div>
+  </aside>
+  <section style="display:flex;flex-direction:column;min-width:0">
+    <div id="chat"></div>
+    <div class="composer">
+      <textarea id="prompt" placeholder="Ask Bag-v1… (Agent mode: describe what to build)"></textarea>
+      <button class="btn" id="btnSend">Send</button>
+    </div>
+  </section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const store={get(k,d){try{return localStorage.getItem('bagv1_'+k)??d}catch(e){return d}},set(k,v){try{localStorage.setItem('bagv1_'+k,v)}catch(e){}}};
+let mode='chat';
+function setMode(m){mode=m;$('tabChat').classList.toggle('on',m==='chat');$('tabAgent').classList.toggle('on',m==='agent');$('tabAgent').classList.toggle('agent',m==='agent');$('sideChat').classList.toggle('hidden',m!=='chat');$('sideAgent').classList.toggle('hidden',m!=='agent');$('prompt').placeholder=m==='chat'?'Ask Bag-v1…':'Describe what to build in the workspace…'}
+$('tabChat').onclick=()=>setMode('chat');$('tabAgent').onclick=()=>setMode('agent');
+for(const id of ['chatProvider','chatModel','agentProvider','agentModel','workspace']){$(id).value=store.get(id,'');$(id).onchange=e=>store.set(id,e.target.value)}
+async function health(){try{const r=await fetch('http://127.0.0.1:8100/health');const d=await r.json();$('agentStatus').textContent='agent: online v'+d.version}catch(e){$('agentStatus').textContent='agent: offline (start BagV1.Agent)'}}
+health();setInterval(health,15000);
+$('btnSaveKeys').onclick=()=>{
+  const prov=$('chatProvider').value;
+  const key=prompt('Paste your '+prov+' API key (stored only on this device):','');
+  if(key!==null&&key.trim()){store.set('key_'+prov,key.trim());alert('Saved '+prov+' key locally.')}
+};
+$('btnUpdate').onclick=async()=>{$('updateMsg').textContent='checking…';try{const r=await fetch('http://127.0.0.1:8100/update/check');const d=await r.json();$('updateMsg').textContent=d.updateAvailable?('Update v'+d.latest+' available — '+d.url):('Up to date (v'+d.current+')')}catch(e){$('updateMsg').textContent='agent offline — start BagV1.Agent'}};
+function add(role,text){const d=document.createElement('div');d.className='msg '+role;d.textContent=text;$('chat').appendChild(d);$('chat').scrollTop=1e9;return d}
+const ENDPOINTS={openrouter:'https://openrouter.ai/api/v1/chat/completions',openai:'https://api.openai.com/v1/chat/completions',nvidia:'https://integrate.api.nvidia.com/v1/chat/completions'};
+$('btnSend').onclick=async()=>{
+  const text=$('prompt').value.trim();if(!text)return;$('prompt').value='';add('user',text);const btn=$('btnSend');btn.disabled=true;
+  try{
+    if(mode==='chat'){
+      const prov=$('chatProvider').value,model=$('chatModel').value.trim()||'meta-llama/llama-3.1-8b-instruct',key=store.get('key_'+prov,'');
+      if(!key){add('bot','No '+prov+' key yet — click ⚙ Keys and paste one.');return}
+      const r=await fetch(ENDPOINTS[prov],{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({model,messages:[{role:'user',content:text}]})});
+      const d=await r.json();add('bot',d.choices?.[0]?.message?.content||JSON.stringify(d).slice(0,400));
+    }else{
+      const prov=$('agentProvider').value,model=$('agentModel').value.trim(),key=store.get('key_'+prov,'');
+      if(!model||!key){add('bot','Set agentic model + key (⚙ Keys) first.');return}
+      $('log').textContent='running…';
+      const r=await fetch('http://127.0.0.1:8100/agent/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:prov,apiKey:key,model,prompt:text,workspace:$('workspace').value.trim()})});
+      const d=await r.json();$('log').textContent=JSON.stringify(d.log||[],null,1);add('bot',d.reply||d.error||JSON.stringify(d).slice(0,400));
+    }
+  }catch(e){add('bot','Error: '+e.message)}
+  btn.disabled=false;
+};
+$('prompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('btnSend').click()}});
+</script></body></html>
