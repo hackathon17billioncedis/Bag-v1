@@ -1,6 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::process::Command;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Restart the local services so new API keys take effect. Fire-and-forget
 /// with elevation; the UI health-polls until services are back.
@@ -22,9 +32,154 @@ fn restart_services() -> Result<(), String> {
     }
 }
 
+fn port_open(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &format!("127.0.0.1:{port}").parse().unwrap(),
+        Duration::from_millis(300),
+    )
+    .is_ok()
+}
+
+fn is_web_dir(dir: &Path) -> bool {
+    dir.join("node_modules")
+        .join("next")
+        .join("dist")
+        .join("bin")
+        .join("next")
+        .exists()
+        || dir.join("server.js").exists()
+}
+
+/// Find the Bag-v1 web app (Next.js) directory on this machine.
+fn find_web_dir() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(dir) = std::env::var("BAGV1_APP_DIR") {
+        candidates.push(PathBuf::from(dir));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("web"));
+            candidates.push(exe_dir.to_path_buf());
+        }
+    }
+    candidates.push(PathBuf::from(r"C:\ProgramData\Bag-v1\app"));
+    // Development / local repo fallback.
+    candidates.push(PathBuf::from(r"C:\Users\Bag-5\Desktop\Bag-v1"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+
+    candidates.into_iter().find(|d| is_web_dir(d))
+}
+
+fn find_node() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let exe = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+            if exe.exists() {
+                return Some(exe);
+            }
+        }
+    }
+    let fallback = PathBuf::from(r"C:\Program Files\nodejs\node.exe");
+    if fallback.exists() {
+        return Some(fallback);
+    }
+    None
+}
+
+fn spawn_web_server() -> Option<Child> {
+    let dir = find_web_dir()?;
+    let node = find_node()?;
+
+    let mut cmd = Command::new(node);
+    if dir.join("server.js").exists() {
+        cmd.arg("server.js");
+    } else {
+        cmd.arg("node_modules/next/dist/bin/next")
+            .arg("start")
+            .arg("-p")
+            .arg("3100")
+            .arg("--hostname")
+            .arg("127.0.0.1");
+    }
+    cmd.current_dir(&dir)
+        .env("NODE_ENV", "production")
+        .env("PORT", "3100")
+        .env("HOSTNAME", "127.0.0.1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    match cmd.spawn() {
+        Ok(child) => Some(child),
+        Err(e) => {
+            log_line(&format!("spawn error: {e}"));
+            None
+        }
+    }
+}
+
+fn log_line(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("bagv1-desktop.log"))
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+fn start_web_server() -> Option<Child> {
+    if port_open(3100) {
+        log_line("port 3100 already open");
+        return None;
+    }
+    match find_web_dir() {
+        Some(d) => log_line(&format!("web dir: {}", d.display())),
+        None => log_line("web dir: NOT FOUND"),
+    }
+    match find_node() {
+        Some(n) => log_line(&format!("node: {}", n.display())),
+        None => log_line("node: NOT FOUND"),
+    }
+    match spawn_web_server() {
+        Some(child) => {
+            log_line(&format!("spawned web server pid {}", child.id()));
+            Some(child)
+        }
+        None => {
+            log_line("spawn failed");
+            None
+        }
+    }
+}
+
 fn main() {
+    // Start the local web service before the window opens so the loading
+    // screen finishes quickly instead of waiting forever on port 3100.
+    let web_child = Arc::new(Mutex::new(start_web_server()));
+    let child_for_exit = Arc::clone(&web_child);
+
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![restart_services])
-        .run(tauri::generate_context!())
-        .expect("error while running Bag-v1 desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while running Bag-v1 desktop application")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                let child = match child_for_exit.lock() {
+                    Ok(mut guard) => guard.take(),
+                    Err(_) => None,
+                };
+                if let Some(mut child) = child {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        });
 }
