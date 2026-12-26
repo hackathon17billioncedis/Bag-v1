@@ -2274,6 +2274,30 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             </div>
 
             <div className="settings-section">
+              <div className="settings-section-title">Updates</div>
+              <button
+                className="export-button"
+                onClick={async () => {
+                  try {
+                    const r = await fetch('http://127.0.0.1:8001/update/check')
+                    const d = await r.json()
+                    if (d.updateAvailable) {
+                      setError(`Update available: v${d.latest} (you have v${d.current}). Download: ${d.url}`)
+                    } else if (d.latest) {
+                      setError(`You're on the latest version (v${d.current}).`)
+                    } else {
+                      setError(d.error || 'Update check failed.')
+                    }
+                  } catch {
+                    setError('Update check needs the local Agent service — use the desktop app, or check GitHub releases.')
+                  }
+                }}
+              >
+                <Download size={14} /> Check for updates
+              </button>
+            </div>
+
+            <div className="settings-section">
               <div className="settings-section-title">Export conversation</div>
               {isExporting ? (
                 <span className="helper">Preparing export…</span>
