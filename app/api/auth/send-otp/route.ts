@@ -32,7 +32,11 @@ function getSmtpConfig() {
 async function sendViaResend(to: string, otp: string): Promise<boolean> {
   const key = process.env.RESEND_API_KEY?.trim()
   if (!key) return false
-  const from = process.env.SMTP_FROM?.trim() || process.env.EMAIL_FROM?.trim() || 'Bag-v1 <onboarding@resend.dev>'
+  const configuredFrom = process.env.SMTP_FROM?.trim() || process.env.EMAIL_FROM?.trim() || ''
+  // Resend only allows its onboarding sender until your own domain is verified.
+  const from = configuredFrom && !/@gmail\.com\s*>?$/.test(configuredFrom)
+    ? configuredFrom
+    : 'Bag-v1 <onboarding@resend.dev>'
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
