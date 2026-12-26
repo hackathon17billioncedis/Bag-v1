@@ -30,8 +30,8 @@ function Install-Svc($name, $display, $exe, $args, $dir, $extraEnv) {
   foreach ($e in $extraEnv) { & $nssm set $name AppEnvironmentExtra $e }
 }
 
-Install-Svc "BagV1.Web" "Bag-v1 Web (127.0.0.1:3100)" $NodeExe "node_modules\next\dist\bin\next start -p 3100" $AppDir @("NODE_ENV=production")
+Install-Svc "BagV1.Web" "Bag-v1 Web (127.0.0.1:3002)" $NodeExe "node_modules\next\dist\bin\next start -p 3002" $AppDir @("NODE_ENV=production")
 Install-Svc "BagV1.Agent" "Bag-v1 Agent (127.0.0.1:8100)" $PythonExe "agent_service.py" $AgentDir @()
 
 Start-Service BagV1.Web; Start-Service BagV1.Agent
-Write-Host "Installed. Web: http://127.0.0.1:3100  Agent health: http://127.0.0.1:8100/health"
+Write-Host "Installed. Web: http://127.0.0.1:3002  Agent health: http://127.0.0.1:8100/health"
