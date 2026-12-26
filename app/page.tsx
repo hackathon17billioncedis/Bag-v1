@@ -183,6 +183,10 @@ export default function HomePage() {
   // Settings (persisted to Neon)
   const [settings, setSettings] = useState<Record<string, string>>({})
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
+  const [mode, setMode] = useState<'chat' | 'agent'>('chat')
+  const [workspace, setWorkspace] = useState('')
+  const [agentLog, setAgentLog] = useState('')
+  const [agentStatus, setAgentStatus] = useState('')
 
   // Thread context menu (rename / duplicate / delete)
   const [threadMenuOpen, setThreadMenuOpen] = useState(false)
@@ -1005,6 +1009,41 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
       return
     }
 
+    if (mode === 'agent') {
+      const nextMessages: ChatMessage[] = [...messages, { role: 'user', content: messageText }]
+      setMessages(nextMessages)
+      setInput('')
+      setError('')
+      setIsSending(true)
+      setIsThinking(true)
+      setAgentStatus('Agent working…')
+      try {
+        const provider = settings.apiProvider === 'openai' ? 'openai' : 'openrouter'
+        const apiKey =
+          provider === 'openai'
+            ? settings.apiKeyOpenAI ?? ''
+            : settings.apiKeyOpenRouter ?? ''
+        const response = await fetch('http://127.0.0.1:8100/agent/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider, apiKey, model, prompt: messageText, workspace: workspace || undefined }),
+        })
+        const payload = await response.json()
+        setAgentLog(JSON.stringify(payload.log ?? [], null, 1))
+        setAgentStatus(payload.status ?? '')
+        const reply = payload.reply || payload.error || 'Agent finished.'
+        setMessages([...nextMessages, { role: 'assistant', content: reply }])
+        setCanvasText(reply)
+      } catch {
+        setError('Agent service unreachable on 127.0.0.1:8100 — desktop app only (start BagV1.Agent).')
+        setMessages([...nextMessages, { role: 'assistant', content: 'Agent service unreachable. Open Bag-v1 Desktop and enable Agent mode there, or start the local agent service.' }])
+      } finally {
+        setIsSending(false)
+        setIsThinking(false)
+      }
+      return
+    }
+
     const activeChatId = chatId || crypto.randomUUID()
     if (!chatId) {
       setChatId(activeChatId)
@@ -1645,7 +1684,18 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
           <div className="chat-header">
             <div className="title-row">
               <div>
-                <div className="section-title">Chat workspace</div>
+                <div className="section-title">{mode === 'agent' ? 'Agent workspace' : 'Chat workspace'}</div>
+                <div className="seg" role="tablist" aria-label="Mode">
+                  <button type="button" className={mode === 'chat' ? 'on' : ''} onClick={() => setMode('chat')}>💬 Chat</button>
+                  <button type="button" className={mode === 'agent' ? 'on agent' : ''} onClick={() => setMode('agent')}>🤖 Agent</button>
+                </div>
+                {mode === 'agent' ? (
+                  <div style={{ marginTop: 8, display: 'grid', gap: 6, maxWidth: 520 }}>
+                    <input className="control" placeholder="Workspace folder (e.g. C:\Users\Bag-5\Desktop\my-project)" value={workspace} onChange={(e) => setWorkspace(e.target.value)} />
+                    <span className="helper">{agentStatus || 'Agent builds locally with the model above + your Settings BYOK key. Desktop only.'}</span>
+                    {agentLog ? <pre className="log" style={{ margin: 0 }}>{agentLog}</pre> : null}
+                  </div>
+                ) : null}
               </div>
               <div className="header-model-slot">
                 {canUseAdvancedTools ? (
