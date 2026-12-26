@@ -20,13 +20,56 @@ function getSmtpConfig() {
   return {
     host,
     port,
-    secure: process.env.SMTP_SECURE === 'true' || port === 465,
+    secure: process.env.SMTP_SECURE?.trim().toLowerCase().startsWith('true') || port === 465,
     auth: {
       user,
-      pass,
+      pass: pass.replace(/\s+/g, ''),
     },
     from,
   }
+}
+
+async function sendViaResend(to: string, otp: string): Promise<boolean> {
+  const key = process.env.RESEND_API_KEY?.trim()
+  if (!key) return false
+  const from = process.env.SMTP_FROM?.trim() || process.env.EMAIL_FROM?.trim() || 'Bag-v1 <onboarding@resend.dev>'
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from, to, subject: 'Your Bag-v1 login code', text: `Your Bag-v1 login code is ${otp}. It expires in 10 minutes.` }),
+  })
+  return res.ok
+}
+
+async function sendWithRetry(to: string, otp: string): Promise<void> {
+  if (await sendViaResend(to, otp)) return
+  const smtp = getSmtpConfig()
+  let lastError: unknown = null
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const transporter = nodemailer.createTransport({
+        host: smtp.host,
+        port: smtp.port,
+        secure: smtp.secure,
+        auth: smtp.auth,
+        connectionTimeout: 15000,
+        greetingTimeout: 15000,
+        socketTimeout: 20000,
+      })
+      await transporter.sendMail({
+        from: smtp.from,
+        to,
+        subject: 'Your Bag-v1 login code',
+        text: `Your Bag-v1 login code is ${otp}. It expires in 10 minutes.`,
+        html: `<p>Your Bag-v1 login code is <strong>${otp}</strong>. It expires in 10 minutes.</p>`,
+      })
+      return
+    } catch (error) {
+      lastError = error
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)))
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Failed to send OTP.')
 }
 
 export async function POST(request: Request) {
@@ -80,36 +123,7 @@ export async function POST(request: Request) {
     const otp = generateOTP()
     const hashedOtp = hashOTP(otp)
 
-    const smtp = getSmtpConfig()
-    const transporter = nodemailer.createTransport({
-      host: smtp.host,
-      port: smtp.port,
-      secure: smtp.secure,
-      auth: smtp.auth,
-    })
-
-    await transporter.sendMail({
-      from: smtp.from,
-      to: email,
-      subject: 'Your Bag-v1 login code',
-      html: `
-        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #0f172a;">
-          <h2 style="margin: 0 0 12px;">Hello,</h2>
-          <p style="margin: 0 0 16px; line-height: 1.6;">
-            Use this one-time code to sign in to Bag-v1.
-          </p>
-          <div style="text-align: center; margin: 24px 0;">
-            <span style="display: inline-block; font-size: 28px; font-weight: 700; padding: 14px 26px; background: #eef2ff; border-radius: 12px; letter-spacing: 6px;">
-              ${otp}
-            </span>
-          </div>
-          <p style="margin: 0 0 12px; line-height: 1.6;">
-            This code expires in 10 minutes. If you did not request it, you can ignore this email.
-          </p>
-          <p style="font-size: 12px; color: #64748b;">Bag-v1 authentication</p>
-        </div>
-      `,
-    })
+    await sendWithRetry(email, otp)
 
     await storeOTP(email, hashedOtp)
 
