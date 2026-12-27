@@ -11,6 +11,7 @@ import {
   Copy,
   Download,
   Edit3,
+  FolderOpen,
   LoaderCircle,
   LogOut,
   Menu,
@@ -193,6 +194,8 @@ export default function HomePage() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
   const [mode, setMode] = useState<'chat' | 'agent'>('chat')
   const [workspace, setWorkspace] = useState('')
+  const [isDesktopShell, setIsDesktopShell] = useState(false)
+  const [isPickingFolder, setIsPickingFolder] = useState(false)
   const [agentLog, setAgentLog] = useState('')
   const [agentStatus, setAgentStatus] = useState('')
   const [agentRuns, setAgentRuns] = useState<Array<{ prompt: string; reply: string; log: Array<{ tool: string; args: Record<string, unknown> }>; status: string }>>([])
@@ -357,6 +360,27 @@ export default function HomePage() {
       await loadConversation(nextId)
     } catch (newChatError) {
       setError(newChatError instanceof Error ? newChatError.message : 'Failed to create a new chat.')
+    }
+  }
+
+  useEffect(() => {
+    const tauri = (window as unknown as { __TAURI__?: { core?: { invoke?: unknown } } }).__TAURI__
+    setIsDesktopShell(Boolean(tauri?.core?.invoke))
+  }, [])
+
+  const pickWorkspaceFolder = async () => {
+    const tauri = (window as unknown as { __TAURI__?: { core?: { invoke?: (cmd: string) => Promise<unknown> } } }).__TAURI__
+    if (!tauri?.core?.invoke) return
+    setIsPickingFolder(true)
+    try {
+      const picked = await tauri.core.invoke('pick_workspace_folder')
+      if (typeof picked === 'string' && picked.trim()) {
+        setWorkspace(picked.trim())
+      }
+    } catch {
+      // Picker unavailable/cancelled — keep the typed path as fallback.
+    } finally {
+      setIsPickingFolder(false)
     }
   }
 
@@ -1988,9 +2012,22 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                 <input
                   className="agent-workspace"
                   placeholder="C:\\Users\\Bag-5\\Desktop\\my-project"
+                  title={workspace || undefined}
                   value={workspace}
+                  readOnly={isDesktopShell}
                   onChange={(event) => setWorkspace(event.target.value)}
                 />
+                {isDesktopShell ? (
+                  <button
+                    type="button"
+                    className="button button-ghost"
+                    disabled={isPickingFolder}
+                    onClick={() => void pickWorkspaceFolder()}
+                    title="Pick a folder on this machine"
+                  >
+                    <FolderOpen size={14} /> {isPickingFolder ? 'Picking…' : 'Browse…'}
+                  </button>
+                ) : null}
                 <span className="agent-status-text">{agentStatus || 'idle'}</span>
                 <button
                   type="button"

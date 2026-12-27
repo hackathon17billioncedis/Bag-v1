@@ -32,6 +32,32 @@ fn restart_services() -> Result<(), String> {
     }
 }
 
+/// Open the native Windows folder picker and return the chosen path
+/// (empty string if cancelled). Uses WinForms so no extra crate is needed.
+#[tauri::command]
+fn pick_workspace_folder() -> Result<String, String> {
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.Description = 'Choose the workspace folder for Agent mode'
+$dialog.ShowNewFolderButton = $true
+if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dialog.SelectedPath)
+}
+"#;
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("could not open folder picker: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 /// Keep in sync with the window URL in tauri.conf.json.
 const WEB_PORT: u16 = 3002;
 
@@ -170,7 +196,7 @@ fn main() {
     let child_for_exit = Arc::clone(&web_child);
 
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![restart_services])
+        .invoke_handler(tauri::generate_handler![restart_services, pick_workspace_folder])
         .build(tauri::generate_context!())
         .expect("error while running Bag-v1 desktop application")
         .run(move |_app, event| {
