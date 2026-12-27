@@ -32,6 +32,9 @@ fn restart_services() -> Result<(), String> {
     }
 }
 
+/// Keep in sync with the window URL in tauri.conf.json.
+const WEB_PORT: u16 = 3002;
+
 fn port_open(port: u16) -> bool {
     TcpStream::connect_timeout(
         &format!("127.0.0.1:{port}").parse().unwrap(),
@@ -100,13 +103,13 @@ fn spawn_web_server() -> Option<Child> {
         cmd.arg("node_modules/next/dist/bin/next")
             .arg("start")
             .arg("-p")
-            .arg("3100")
+            .arg(WEB_PORT.to_string())
             .arg("--hostname")
             .arg("127.0.0.1");
     }
     cmd.current_dir(&dir)
         .env("NODE_ENV", "production")
-        .env("PORT", "3100")
+        .env("PORT", WEB_PORT.to_string())
         .env("HOSTNAME", "127.0.0.1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -136,8 +139,8 @@ fn log_line(msg: &str) {
 }
 
 fn start_web_server() -> Option<Child> {
-    if port_open(3100) {
-        log_line("port 3100 already open");
+    if port_open(WEB_PORT) {
+        log_line(&format!("port {WEB_PORT} already open"));
         return None;
     }
     match find_web_dir() {
