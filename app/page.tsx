@@ -3,6 +3,9 @@
 import { ChangeEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
+  AudioLines,
+  Bot,
+  Brain,
   Check,
   ChevronDown,
   Copy,
@@ -10,16 +13,18 @@ import {
   Edit3,
   LoaderCircle,
   Lock,
+  LogOut,
+  Menu,
+  MessageSquare,
   Mic,
   MicOff,
   MoreHorizontal,
   Paperclip,
   PhoneOff,
   Plus,
-  Menu,
-  RefreshCcw,
   Search,
   Settings,
+  Square,
   ThumbsDown,
   ThumbsUp,
   Trash2,
@@ -1539,398 +1544,451 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     void startVoiceTurn()
   }
 
+  if (isSessionLoading) {
+    return (
+      <main className="boot-screen">
+        <div className="boot-card">
+          <Image src="/Bag-v1.png" alt="Bag-v1" width={40} height={40} priority />
+          <LoaderCircle className="spin" size={17} />
+          <span>Loading Bag-v1…</span>
+        </div>
+      </main>
+    )
+  }
+
+  if (!sessionUser) {
+    return (
+      <main className="auth-screen">
+        <div className="auth-glow" aria-hidden="true" />
+        <section className="auth-card">
+          <div className="auth-brand">
+            <Image src="/Bag-v1.png" alt="Bag-v1" width={64} height={64} priority />
+            <h1>Bag-v1</h1>
+            <p>One workspace for chat and local agents.</p>
+          </div>
+          <div className="auth-tabs" role="tablist" aria-label="Authentication">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMode === 'sign-in'}
+              className={authMode === 'sign-in' ? 'on' : ''}
+              onClick={() => setAuthMode('sign-in')}
+            >
+              Sign in
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMode === 'sign-up'}
+              className={authMode === 'sign-up' ? 'on' : ''}
+              onClick={() => setAuthMode('sign-up')}
+            >
+              Sign up
+            </button>
+          </div>
+          <EmailOTPAuth
+            className="auth-form"
+            fullWidth
+            onSuccess={async (signedInUser) => {
+              setSessionUser(signedInUser)
+              setUserId(signedInUser.id)
+              window.location.reload()
+            }}
+          />
+          <p className="auth-foot">
+            Passwordless email code · {authMode === 'sign-up' ? 'New accounts are created on first sign-in.' : 'Your history syncs to this account.'}
+          </p>
+        </section>
+      </main>
+    )
+  }
+
   return (
-    <main className="app-shell">
-      <div className="container">
-        <header className="topbar">
-          <div className="brand">
-            <div className="brand-mark brand-logo" aria-hidden="true">
-              <Image src="/Bag-v1.png" alt="" width={42} height={42} priority />
+    <main className={`app ${isSidebarOpen ? 'sidebar-open' : 'sidebar-collapsed'}`} data-theme={settings.theme ?? 'dark'}>
+      <aside className="sidebar" aria-label="Conversation sidebar">
+        <div className="sidebar-top">
+          <div className="brand-row">
+            <div className="brand-logo" aria-hidden="true">
+              <Image src="/Bag-v1.png" alt="" width={30} height={30} priority />
             </div>
-            <div className="brand-copy">
-              <h1>BAG-V1</h1>
-            </div>
-            {sessionUser ? (
-              <button
-                className="icon-button sidebar-toggle"
-                type="button"
-                onClick={() => setIsSidebarOpen((current) => !current)}
-                aria-label={isSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
-              >
-                <Menu size={16} />
-              </button>
-            ) : null}
+            <span className="brand-name">BAG-V1</span>
+            <button
+              className="icon-btn"
+              type="button"
+              onClick={() => setIsSidebarOpen(false)}
+              aria-label="Hide sidebar"
+            >
+              <Menu size={16} />
+            </button>
           </div>
+          <button className="new-chat-btn" type="button" onClick={() => void startNewConversation()}>
+            <Plus size={16} /> New chat
+          </button>
+        </div>
 
-          <div className="toolbar-left">
-            {sessionUser ? (
-              <>
-                <button
-                  className="button button-ghost"
-                  type="button"
-                  onClick={async () => {
-                    await fetch(apiUrl('/api/auth/logout'), { method: 'POST' })
-                    window.location.reload()
-                  }}
-                >
-                  <RefreshCcw size={16} /> Sign out
-                </button>
-                <button
-                  className="button button-ghost"
-                  type="button"
-                  onClick={() => setIsSettingsOpen(true)}
-                  aria-label="Open settings"
-                >
-                  <Settings size={16} /> Settings
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  className="button button-ghost"
-                  type="button"
-                  onClick={() => {
-                    setAuthMode('sign-in')
-                    setIsAuthMenuOpen((current) => !current)
-                  }}
-                >
-                  Sign in
-                </button>
-                <button
-                  className="button button-primary"
-                  type="button"
-                  onClick={() => {
-                    setAuthMode('sign-up')
-                    setIsAuthMenuOpen((current) => !current)
-                  }}
-                >
-                  Sign up
-                </button>
-              </>
-            )}
-          </div>
+        <nav className="sidebar-nav" aria-label="Workspace">
+          <a href="/memory">
+            <Brain size={15} /> Memory
+          </a>
+          <a href="/admin">
+            <Lock size={15} /> Admin
+          </a>
+        </nav>
 
-        </header>
-
-        <div className={`workspace-layout ${sessionUser ? (isSidebarOpen ? 'sidebar-open' : 'sidebar-closed') : 'sidebar-closed'}`}>
-          {sessionUser ? (
-            <aside className="panel workspace-sidebar" aria-label="Conversation sidebar">
-              <div className="sidebar-header">
-                <div>
-                  <div className="section-title">Chats</div>
-                  <p className="section-subtitle">New chat, history, and memory.</p>
+        <div className="sidebar-scroll">
+          <div className="sidebar-label">History</div>
+          {isWorkspaceLoading ? (
+            <div className="sidebar-empty">Loading conversations…</div>
+          ) : threads.length === 0 ? (
+            <div className="sidebar-empty">No chats yet. Start a new one.</div>
+          ) : (
+            threads.map((thread) => {
+              const active = thread.id === chatId
+              return (
+                <div key={thread.id} className={`thread-row${active ? ' active' : ''}`}>
+                  <button
+                    type="button"
+                    className="thread-link"
+                    onClick={() => void loadConversation(thread.id)}
+                  >
+                    <span className="thread-title">{thread.title}</span>
+                    <span className="thread-preview">{thread.lastMessagePreview || 'No messages yet'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="thread-more"
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      openThreadMenu(thread.id, event.clientX, event.clientY)
+                    }}
+                    aria-label="Thread options"
+                  >
+                    <MoreHorizontal size={15} />
+                  </button>
                 </div>
-                <button className="button button-primary" type="button" onClick={() => void startNewConversation()}>
-                  <Plus size={16} /> New chat
-                </button>
+              )
+            })
+          )}
+
+          <div className="sidebar-label">Memory</div>
+          {memory.length === 0 ? (
+            <div className="sidebar-empty">No saved notes yet.</div>
+          ) : (
+            memory.map((item) => (
+              <div key={item.id} className="memory-note">
+                <strong>{item.text}</strong>
+                <small>{new Date(item.createdAt).toLocaleDateString()}</small>
               </div>
+            ))
+          )}
+        </div>
 
-              <>
-                <section className="sidebar-section">
-                  <div className="section-title">History</div>
-                  <div className="sidebar-list">
-                    {isWorkspaceLoading ? (
-                      <div className="locked-panel">
-                        <p className="helper">Loading your conversations...</p>
-                      </div>
-                    ) : threads.length === 0 ? (
-                      <div className="locked-panel">
-                        <p className="helper">No previous chats yet. Start a new one.</p>
-                      </div>
-                    ) : (
-                      threads.map((thread) => {
-                        const active = thread.id === chatId
-                        return (
-                          <div
-                            key={thread.id}
-                            className="sidebar-item-wrapper"
-                            onMouseEnter={() => {}}
-                            onMouseLeave={() => {}}
-                          >
-                            <button
-                              type="button"
-                              className={`sidebar-item ${active ? 'active' : ''}`}
-                              onClick={() => void loadConversation(thread.id)}
-                            >
-                              <strong>{thread.title}</strong>
-                              <small>{thread.lastMessagePreview || 'No preview available.'}</small>
-                            </button>
-                            <button
-                              type="button"
-                              className="thread-menu-button"
-                              onClick={(event) => {
-                                event.stopPropagation()
-                                openThreadMenu(thread.id, event.clientX, event.clientY)
-                              }}
-                              aria-label="Thread options"
-                            >
-                              <MoreHorizontal size={14} />
-                            </button>
-                          </div>
-                        )
-                      })
-                    )}
-                  </div>
-                </section>
+        <div className="sidebar-foot">
+          <div className="user-chip">
+            <span className="avatar" aria-hidden="true">
+              {sessionUser.email.slice(0, 1).toUpperCase()}
+            </span>
+            <span className="user-email" title={sessionUser.email}>
+              {sessionUser.email}
+            </span>
+          </div>
+          <button
+            className="icon-btn"
+            type="button"
+            onClick={() => setIsSettingsOpen(true)}
+            aria-label="Settings"
+            title="Settings"
+          >
+            <Settings size={16} />
+          </button>
+          <button
+            className="icon-btn"
+            type="button"
+            aria-label="Sign out"
+            title="Sign out"
+            onClick={async () => {
+              await fetch(apiUrl('/api/auth/logout'), { method: 'POST' })
+              window.location.reload()
+            }}
+          >
+            <LogOut size={16} />
+          </button>
+        </div>
+      </aside>
 
-                <section className="sidebar-section">
-                  <div className="section-title">Memory</div>
-                  <div className="sidebar-list">
-                    {memory.length === 0 ? (
-                      <div className="locked-panel">
-                        <p className="helper">No saved memories yet. Chat a bit and we’ll keep useful notes here.</p>
-                      </div>
-                    ) : (
-                      memory.map((item) => (
-                        <div key={item.id} className="sidebar-memory">
-                          <strong>{item.text}</strong>
-                          <small>{new Date(item.createdAt).toLocaleString()}</small>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </section>
-              </>
-            </aside>
+      <section className="main">
+        <header className="topbar">
+          {!isSidebarOpen ? (
+            <button
+              className="icon-btn"
+              type="button"
+              onClick={() => setIsSidebarOpen(true)}
+              aria-label="Show sidebar"
+            >
+              <Menu size={16} />
+            </button>
           ) : null}
 
-          <section className="panel chat-panel workspace-panel">
-          <div className="chat-header">
-            <div className="title-row">
-              <div>
-                <div className="section-title">{mode === 'agent' ? 'Agent workspace' : 'Chat workspace'}</div>
-                <div className="seg" role="tablist" aria-label="Mode">
-                  <button type="button" className={mode === 'chat' ? 'on' : ''} onClick={() => setMode('chat')}>💬 Chat</button>
-                  <button type="button" className={mode === 'agent' ? 'on agent' : ''} onClick={() => setMode('agent')}>🤖 Agent</button>
-                </div>
-                {mode === 'agent' ? (
-                  <div className="agent-toolbar">
-                    <span className={`agent-dot${isSending ? ' running' : ''}`} />
-                    <input className="control agent-workspace" placeholder="Workspace folder (e.g. C:\Users\Bag-5\Desktop\my-project)" value={workspace} onChange={(e) => setWorkspace(e.target.value)} />
-                    <span className="helper">{agentStatus || 'idle'}</span>
-                    <button type="button" className="button button-danger" disabled={!isSending} onClick={() => agentAbortRef.current?.abort()}>Stop</button>
-                  </div>
-                ) : null}
-              </div>
-              <div className="header-model-slot">
-                {canUseAdvancedTools ? (
-                  <div className="model-switcher model-switcher-inline header-model-switcher">
-                    <button
-                      className="model-switcher-trigger model-switcher-compact header-model-trigger"
-                      type="button"
-                      onClick={() => setIsModelMenuOpen((current) => !current)}
-                      aria-expanded={isModelMenuOpen}
-                      aria-haspopup="menu"
-                    >
-                      <div className="model-switcher-copy">
-                        <span className="model-switcher-label">Model</span>
-                        <strong>{currentModel.label}</strong>
-                      </div>
-                      <ChevronDown size={14} />
-                    </button>
+          <div className="mode-tabs" role="tablist" aria-label="Mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'chat'}
+              className={mode === 'chat' ? 'on' : ''}
+              onClick={() => setMode('chat')}
+            >
+              <MessageSquare size={14} /> Chat
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'agent'}
+              className={mode === 'agent' ? 'on agent' : ''}
+              onClick={() => setMode('agent')}
+            >
+              <Bot size={14} /> Agent
+            </button>
+          </div>
 
-                    {isModelMenuOpen ? (
-                      <div className="model-switcher-menu" role="menu">
-                        {groupedModelOptions.map((group) => (
-                          <div key={group.category} className="model-switcher-group">
-                            <span className="model-switcher-group-label">{group.category}</span>
-                            {group.options.map((option) => {
-                              const active = option.id === model
-                              return (
-                                <button
-                                  key={option.id}
-                                  type="button"
-                                  className={`model-switcher-item ${active ? 'active' : ''}`}
-                                  onClick={() => {
-                                    setModel(option.id)
-                                    setIsModelMenuOpen(false)
-                                  }}
-                                  role="menuitemradio"
-                                  aria-checked={active}
-                                >
-                                  <div>
-                                    <strong>{option.label}</strong>
-                                    <span>{option.bestFor}</span>
-                                  </div>
-                                  {active ? <Check size={16} /> : null}
-                                </button>
-                              )
-                            })}
+          <div className="topbar-spacer" />
+
+          <div className="model-picker">
+            <button
+              className="model-trigger"
+              type="button"
+              onClick={() => setIsModelMenuOpen((current) => !current)}
+              aria-expanded={isModelMenuOpen}
+              aria-haspopup="menu"
+            >
+              <span className="model-trigger-copy">
+                <small>Model</small>
+                <strong>{currentModel.label}</strong>
+              </span>
+              <ChevronDown size={14} />
+            </button>
+
+            {isModelMenuOpen ? (
+              <div className="model-popover" role="menu">
+                {groupedModelOptions.map((group) => (
+                  <div key={group.category}>
+                    <span className="model-group-label">{group.category}</span>
+                    {group.options.map((option) => {
+                      const active = option.id === model
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          className={`model-item${active ? ' active' : ''}`}
+                          onClick={() => {
+                            setModel(option.id)
+                            setIsModelMenuOpen(false)
+                          }}
+                          role="menuitemradio"
+                          aria-checked={active}
+                        >
+                          <span className="model-item-copy">
+                            <strong>{option.label}</strong>
+                            <span>{option.bestFor}</span>
+                          </span>
+                          {active ? <Check size={15} /> : null}
+                        </button>
+                      )
+                    })}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </header>
+
+        {mode === 'chat' ? (
+          <div className="stage">
+            <div className="messages">
+              {messages.length === 0 ? (
+                <div className="hero">
+                  <div className="hero-mark" aria-hidden="true">
+                    <Image src="/Bag-v1.png" alt="" width={54} height={54} priority />
+                  </div>
+                  <h2>What are we building?</h2>
+                  <p>
+                    Ask anything, drop in a file, or switch to Agent to let Bag-v1 work inside a folder on this
+                    machine.
+                  </p>
+                  <div className="hero-prompts">
+                    {QUICK_PROMPTS.map((prompt) => (
+                      <button
+                        key={prompt}
+                        className="hero-prompt"
+                        type="button"
+                        onClick={() => void submitChat(prompt)}
+                        disabled={isSending}
+                      >
+                        {prompt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {messages.map((message, index) => {
+                const isAssistant = message.role === 'assistant'
+                const displayContent = isAssistant
+                  ? formatAssistantDisplayText(message.content)
+                  : message.content
+
+                return (
+                  <article key={`${message.role}-${index}`} className={`message ${message.role}`}>
+                    <div className="message-meta">{message.role === 'user' ? 'You' : APP_NAME}</div>
+                    <div className="bubble">{displayContent}</div>
+                    <div className="message-actions">
+                      <button
+                        type="button"
+                        className="message-action"
+                        onClick={() => copyMessage(message.content)}
+                        aria-label="Copy message"
+                      >
+                        <Copy size={14} />
+                      </button>
+                      {isAssistant ? (
+                        <>
+                          <button
+                            type="button"
+                            className={`message-action${feedbackSent.has(index) ? ' feedback-sent' : ''}`}
+                            onClick={() => sendFeedback(index, 1)}
+                            aria-label={feedbackSent.has(index) ? 'Feedback sent — helpful' : 'Helpful reply'}
+                            disabled={feedbackSent.has(index)}
+                          >
+                            <ThumbsUp size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className={`message-action${feedbackSent.has(index) ? ' feedback-sent' : ''}`}
+                            onClick={() => sendFeedback(index, -1)}
+                            aria-label={feedbackSent.has(index) ? 'Feedback sent — unhelpful' : 'Unhelpful reply'}
+                            disabled={feedbackSent.has(index)}
+                          >
+                            <ThumbsDown size={14} />
+                          </button>
+                        </>
+                      ) : null}
+                    </div>
+                  </article>
+                )
+              })}
+
+              {isThinking ? (
+                <div className="thinking-indicator" aria-live="polite">
+                  <LoaderCircle size={15} className="spin" />
+                  <span>Thinking with {currentModel.label}…</span>
+                </div>
+              ) : null}
+              <div ref={messagesEndRef} />
+            </div>
+          </div>
+        ) : (
+          <div className="agent-stage">
+            <div className="agent-timeline">
+              <div className="pane-title">Tasks</div>
+              {agentRuns.length === 0 ? (
+                <div className="agent-empty">
+                  <Bot size={24} />
+                  <strong>Agent ready</strong>
+                  <span>
+                    Describe a build task below. Tool calls, edits, and command output will appear here as
+                    cards.
+                  </span>
+                </div>
+              ) : (
+                agentRuns.map((run, i) => (
+                  <article key={i} className="agent-run">
+                    <div className="agent-run-prompt">{run.prompt}</div>
+                    {run.log.length > 0 ? (
+                      <div className="agent-run-tools">
+                        {run.log.map((call, j) => (
+                          <div key={j} className="agent-tool">
+                            <span className="agent-tool-name">{call.tool}</span>
+                            <span className="agent-tool-args">
+                              {JSON.stringify(call.args).slice(0, 180)}
+                            </span>
                           </div>
                         ))}
                       </div>
                     ) : null}
-                  </div>
-                ) : (
-                  <div className="locked-model-space header-model-switcher">
-                    <button
-                      className="model-switcher-trigger model-switcher-locked model-switcher-compact header-model-trigger"
-                      type="button"
-                      disabled
-                    >
-                      <div className="model-switcher-copy">
-                        <span className="model-switcher-label">Model</span>
-                        <strong>Llama 3.1 8B</strong>
-                        <span>Locked until sign in</span>
-                      </div>
-                      <Lock size={14} />
-                    </button>
-                  </div>
-                )}
-              </div>
-              <div className="user-chip">
-                <span>{sessionUser?.email ?? (isSessionLoading ? 'Loading session...' : 'Guest mode')}</span>
-              </div>
-            </div>
-
-            {isAuthMenuOpen && !sessionUser ? (
-              <div className="auth-popover">
-                <div className="section-title">{authMode === 'sign-in' ? 'Sign in' : 'Sign up'}</div>
-                <EmailOTPAuth
-                  className="auth-button-wrap"
-                  fullWidth
-                  onSuccess={async (signedInUser) => {
-                    setSessionUser(signedInUser)
-                    setUserId(signedInUser.id)
-                    setIsAuthMenuOpen(false)
-                    window.location.reload()
-                  }}
-                />
-              </div>
-            ) : null}
-          </div>
-
-          {mode === 'agent' ? (
-            <div className="agent-harness">
-              <div className="agent-timeline">
-                <div className="agent-pane-title">Tasks</div>
-                {agentRuns.length === 0 ? (
-                  <p className="helper">No agent runs yet. Describe a build task below — tool calls will appear here as cards.</p>
-                ) : agentRuns.map((run, i) => (
-                  <article key={i} className="agent-run">
-                    <div className="agent-run-prompt">{run.prompt}</div>
-                    <div className="agent-run-tools">
-                      {run.log.length === 0 ? <span className="helper">no tool calls</span> : run.log.map((call, j) => (
-                        <div key={j} className="agent-tool"><span className="agent-tool-name">{call.tool}</span><span className="agent-tool-args">{JSON.stringify(call.args).slice(0, 160)}</span></div>
-                      ))}
-                    </div>
                     {run.reply ? <div className="agent-run-reply">{run.reply}</div> : null}
-                    <div className="helper">{run.status}</div>
+                    <div className="agent-run-status">{run.status || 'done'}</div>
                   </article>
-                ))}
-              </div>
-              <div className="agent-inspector">
-                <div className="agent-pane-title">Workspace</div>
-                {agentFiles.length === 0 ? <p className="helper">Run a task to populate the file list.</p> : (
-                  <ul className="agent-files">{agentFiles.map((f) => <li key={f.name}><span>{f.type === 'dir' ? '📁' : '📄'} {f.name}</span><span className="helper">{f.size !== null && f.size !== undefined ? `${f.size} B` : ''}</span></li>)}</ul>
-                )}
-                <div className="agent-pane-title">Raw log</div>
-                <pre className="log">{agentLog || '—'}</pre>
-              </div>
+                ))
+              )}
+              <div ref={messagesEndRef} />
             </div>
-          ) : null}
 
-          <div className="messages">
-            {messages.length === 0 ? (
-              <div className="empty-state">
-                <h2>How can I help?</h2>
-                <p>Ask a question, upload a file, or open a tool from the plus menu.</p>
+            <aside className="agent-inspector">
+              <div className="pane-title">Workspace files</div>
+              {agentFiles.length === 0 ? (
+                <p className="helper">Run a task to list files here.</p>
+              ) : (
+                <ul className="agent-files">
+                  {agentFiles.map((f) => (
+                    <li key={f.name}>
+                      <span className="file-name">
+                        {f.type === 'dir' ? '▸ ' : '· '}
+                        {f.name}
+                      </span>
+                      <span className="file-size">{f.size ?? ''}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="pane-title" style={{ marginTop: 10 }}>
+                Raw log
               </div>
-            ) : null}
-
-            {isThinking ? (
-              <div className="thinking-indicator" aria-live="polite">
-                <LoaderCircle size={16} className="spin" />
-                <span>Thinking with {currentModel.label}...</span>
-              </div>
-            ) : null}
-
-            {messages.map((message, index) => {
-              const isAssistant = message.role === 'assistant'
-              const displayContent = isAssistant
-                ? formatAssistantDisplayText(message.content)
-                : message.content
-
-              return (
-                <article key={`${message.role}-${message.content.slice(0, 24)}`} className={`message ${message.role}`}>
-                  <div className="message-meta">{message.role === 'user' ? 'You' : APP_NAME}</div>
-                  <div className="bubble">{displayContent}</div>
-                  <div className="message-actions">
-                    <button
-                      type="button"
-                      className="message-action"
-                      onClick={() => copyMessage(message.content)}
-                      aria-label="Copy message"
-                    >
-                      <Copy size={14} />
-                    </button>
-                    {isAssistant ? (
-                      <>
-                        <button
-                          type="button"
-                          className={`message-action${feedbackSent.has(index) ? ' feedback-sent' : ''}`}
-                          onClick={() => sendFeedback(index, 1)}
-                          aria-label={feedbackSent.has(index) ? 'Feedback sent — helpful' : 'Helpful reply'}
-                          disabled={feedbackSent.has(index)}
-                        >
-                          <ThumbsUp size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className={`message-action${feedbackSent.has(index) ? ' feedback-sent' : ''}`}
-                          onClick={() => sendFeedback(index, -1)}
-                          aria-label={feedbackSent.has(index) ? 'Feedback sent — unhelpful' : 'Unhelpful reply'}
-                          disabled={feedbackSent.has(index)}
-                        >
-                          <ThumbsDown size={14} />
-                        </button>
-                      </>
-                    ) : null}
-                  </div>
-                </article>
-              )
-            })}
-            <div ref={messagesEndRef} />
+              <pre className="raw-log">{agentLog || '—'}</pre>
+            </aside>
           </div>
+        )}
 
-          <form className="composer" onSubmit={handleSubmit}>
-            <input ref={fileInputRef} type="file" className="sr-only" multiple onChange={handleAttachmentPick} />
+        <div className="composer-dock">
+          <div className="composer-dock-inner">
+            {mode === 'agent' ? (
+              <div className="agent-bar">
+                <span className={`agent-dot${isSending ? ' running' : ''}`} />
+                <span className="agent-bar-label">Workspace</span>
+                <input
+                  className="agent-workspace"
+                  placeholder="C:\\Users\\Bag-5\\Desktop\\my-project"
+                  value={workspace}
+                  onChange={(event) => setWorkspace(event.target.value)}
+                />
+                <span className="agent-status-text">{agentStatus || 'idle'}</span>
+                <button
+                  type="button"
+                  className="button button-danger"
+                  disabled={!isSending}
+                  onClick={() => agentAbortRef.current?.abort()}
+                >
+                  <Square size={12} /> Stop
+                </button>
+              </div>
+            ) : null}
 
-            <div className="composer-toolbar">
-              <button
-                className="icon-button"
-                type="button"
-                onClick={() => setIsToolMenuOpen((current) => !current)}
-                aria-label="Open tools"
-                aria-expanded={isToolMenuOpen}
-              >
-                <Plus size={16} />
-              </button>
+            <form className="composer" onSubmit={handleSubmit}>
+              <input ref={fileInputRef} type="file" className="sr-only" multiple onChange={handleAttachmentPick} />
 
               {isToolMenuOpen ? (
                 <div className="tools-popover">
                   <button
-                    className="tools-popover-item"
+                    className={`tools-popover-item${webSearchEnabled ? ' on' : ''}`}
                     type="button"
                     onClick={() => {
-                      if (!canUseAdvancedTools) {
-                        setIsToolMenuOpen(false)
-                        return
-                      }
                       setWebSearchEnabled((current) => !current)
                       setIsToolMenuOpen(false)
                     }}
-                    disabled={!canUseAdvancedTools}
                   >
                     <Search size={16} />
                     <span>
                       <strong>Web search</strong>
                       <small>
-                        {canUseAdvancedTools
-                          ? webSearchEnabled
-                            ? 'Search the live web for this chat'
-                            : 'Ground current answers with the web'
-                          : 'Sign in to unlock live search'}
+                        {webSearchEnabled ? 'Searching the live web for this chat' : 'Ground answers with the web'}
                       </small>
                     </span>
                   </button>
@@ -1938,197 +1996,187 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                     className="tools-popover-item"
                     type="button"
                     onClick={() => {
-                      if (!canUseAdvancedTools) {
-                        setIsToolMenuOpen(false)
-                        setAuthMode('sign-in')
-                        setIsAuthMenuOpen(true)
-                        return
-                      }
                       setActiveToolPanel('canvas')
                       setIsToolMenuOpen(false)
                     }}
-                    disabled={!canUseAdvancedTools}
                   >
                     <Copy size={16} />
                     <span>
                       <strong>Canvas</strong>
-                      <small>{canUseAdvancedTools ? 'Edit, copy, export' : 'Sign in to unlock canvas'}</small>
+                      <small>Edit, copy, and export the reply</small>
                     </span>
                   </button>
                   <button
                     className="tools-popover-item"
                     type="button"
                     onClick={() => {
-                      if (!canUseAdvancedTools) {
-                        setIsToolMenuOpen(false)
-                        setAuthMode('sign-in')
-                        setIsAuthMenuOpen(true)
-                        return
-                      }
                       setIsToolMenuOpen(false)
                       openFilePicker()
                     }}
-                    disabled={!canUseAdvancedTools}
                   >
                     <Paperclip size={16} />
                     <span>
                       <strong>Upload file</strong>
-                      <small>{canUseAdvancedTools ? 'Attach files to chat' : 'Sign in to unlock uploads'}</small>
+                      <small>Attach a file to this chat</small>
                     </span>
                   </button>
                 </div>
               ) : null}
-            </div>
 
-            {attachments.length > 0 ? (
-              <div className="attachment-strip">
-                {attachments.map((attachment) => (
-                  <span key={attachment.id} className="attachment-chip">
-                    <span>
-                      <strong>{attachment.name}</strong>
-                      <small>{attachment.type || 'file'}</small>
+              {attachments.length > 0 ? (
+                <div className="attachment-strip">
+                  {attachments.map((attachment) => (
+                    <span key={attachment.id} className="attachment-chip">
+                      <span>
+                        <strong>{attachment.name}</strong>
+                        <small>{attachment.type || 'file'}</small>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => removeAttachment(attachment.id)}
+                        aria-label={`Remove ${attachment.name}`}
+                      >
+                        <X size={13} />
+                      </button>
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => removeAttachment(attachment.id)}
-                      aria-label={`Remove ${attachment.name}`}
-                    >
-                      <X size={14} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            ) : null}
+                  ))}
+                </div>
+              ) : null}
 
-            <div className="composer-row">
               <textarea
-                className="textarea"
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
                 onKeyDown={handleComposerKeyDown}
-                placeholder="Ask Bag-v1 anything..."
-                rows={5}
+                placeholder={mode === 'agent' ? 'Describe what to build in the workspace…' : 'Ask Bag-v1 anything…'}
+                rows={2}
               />
-              <div className="composer-send-stack">
+
+              <div className="composer-row">
                 <button
-                  className="voice-fab"
+                  className={`icon-btn${isToolMenuOpen ? ' active' : ''}`}
                   type="button"
-                  onClick={enterVoiceRoom}
-                  aria-label="Start voice conversation"
-                  title="Talk to Bag-v1"
+                  onClick={() => setIsToolMenuOpen((current) => !current)}
+                  aria-label="Tools"
+                  aria-expanded={isToolMenuOpen}
+                  title="Tools"
                 >
-                  <Mic size={26} />
+                  <Plus size={17} />
                 </button>
                 <button
-                  className={`icon-button${isVoiceMode && isRecordingVoice ? ' recording' : ''}`}
+                  className="icon-btn"
+                  type="button"
+                  onClick={openFilePicker}
+                  aria-label="Upload file"
+                  title="Upload file"
+                >
+                  <Paperclip size={16} />
+                </button>
+                <button
+                  className={`icon-btn${isListening || isRecordingVoice ? ' active' : ''}`}
                   type="button"
                   onClick={isVoiceMode ? toggleVoiceTurn : toggleListening}
-                  aria-label={
-                    isVoiceMode
-                      ? isRecordingVoice
-                        ? 'Stop recording and send voice turn'
-                        : isSpeaking
-                          ? 'Interrupt reply and start recording'
-                          : 'Start voice turn'
-                      : isListening
-                        ? 'Stop dictation'
-                        : 'Start dictation'
-                  }
+                  aria-label={isVoiceMode ? 'Toggle voice turn' : isListening ? 'Stop dictation' : 'Dictate'}
+                  title="Dictate"
                 >
-                  {isVoiceMode ? (
-                    isRecordingVoice || isSpeaking ? <MicOff size={16} /> : <Mic size={16} />
-                  ) : isListening ? (
-                    <MicOff size={16} />
-                  ) : (
-                    <Mic size={16} />
-                  )}
+                  {isListening || isRecordingVoice ? <MicOff size={16} /> : <Mic size={16} />}
                 </button>
-                <div className="tts-row">
-                  <button
-                    className="icon-button"
-                    type="button"
-                    onClick={() => speak(messages.at(-1)?.content ?? 'Voice is ready.')}
-                    disabled={messages.length === 0 || isSpeaking}
-                    aria-label="Read last reply"
-                  >
-                    <Volume2 size={16} />
-                  </button>
-                  {canUseAdvancedTools ? (
-                    <select
-                      className="tts-select"
-                      value={ttsModel}
-                      onChange={(event) => setTtsModel(event.target.value)}
-                      aria-label="TTS model"
-                    >
-                      {TTS_MODEL_OPTIONS.map((option) => (
-                        <option key={option.id} value={option.id}>
-                          {option.label}
-                        </option>
-                      ))}
-                    </select>
-                  ) : null}
-                </div>
-                <button className="button button-primary" type="submit" disabled={isSending || input.trim().length === 0}>
-                  <ArrowUpRight size={16} /> {isSending ? 'Sending...' : 'Send'}
+                <button
+                  className="icon-btn"
+                  type="button"
+                  onClick={enterVoiceRoom}
+                  aria-label="Voice conversation"
+                  title="Voice conversation"
+                >
+                  <AudioLines size={16} />
+                </button>
+                <button
+                  className="icon-btn"
+                  type="button"
+                  onClick={() => void speak(messages.at(-1)?.content ?? 'Voice is ready.')}
+                  disabled={messages.length === 0 || isSpeaking}
+                  aria-label="Read last reply"
+                  title="Read last reply"
+                >
+                  <Volume2 size={16} />
+                </button>
+                <select
+                  className="tts-select"
+                  value={ttsModel}
+                  onChange={(event) => setTtsModel(event.target.value)}
+                  aria-label="Voice model"
+                  title="Voice model"
+                >
+                  {TTS_MODEL_OPTIONS.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="grow" />
+
+                {webSearchEnabled ? <span className="pill">Web search on</span> : null}
+
+                <button
+                  className="send-btn"
+                  type="submit"
+                  disabled={isSending || input.trim().length === 0}
+                  aria-label="Send"
+                  title="Send"
+                >
+                  {isSending ? <LoaderCircle size={17} className="spin" /> : <ArrowUpRight size={18} />}
                 </button>
               </div>
-            </div>
+            </form>
 
-            <p className="helper">{error || 'Type, dictate, upload, or use voice output.'}</p>
-          </form>
-
-          <div className="workspace-actions-row">
-            <div className="quick-prompts quick-prompts-inline">
-              {QUICK_PROMPTS.map((prompt) => (
-                <button
-                  key={prompt}
-                  className="chip"
-                  type="button"
-                  onClick={() => submitChat(prompt)}
-                  disabled={isSending}
-                >
-                  {prompt}
-                </button>
-              ))}
-            </div>
+            <p className={`composer-note${error ? ' error-text' : ''}`}>
+              {error ||
+                (mode === 'agent'
+                  ? 'Runs locally in your workspace with the selected model and your BYOK key.'
+                  : 'Enter to send · Shift+Enter for a new line')}
+            </p>
           </div>
-
-          {activeToolPanel ? (
-            <div className="tool-sheet">
-              {activeToolPanel === 'canvas' ? (
-                <div className="sidebar-card">
-                  <div className="section-title">Canvas</div>
-                  <textarea
-                    ref={canvasRef}
-                    className="textarea canvas-textarea"
-                    value={canvasText}
-                    onChange={(event) => setCanvasText(event.target.value)}
-                    placeholder="The latest assistant reply will appear here. Edit it freely for letters, code, and documents."
-                    rows={12}
-                  />
-
-                  <div className="canvas-actions">
-                    <button className="button button-ghost" type="button" onClick={copyCanvas} disabled={!canvasText.trim()}>
-                      <Copy size={16} /> Copy
-                    </button>
-                    <button className="button button-ghost" type="button" onClick={downloadTextFile} disabled={!canvasText.trim()}>
-                      <Download size={16} /> TXT
-                    </button>
-                    <button className="button button-ghost" type="button" onClick={downloadPdfFile} disabled={!canvasText.trim()}>
-                      <Download size={16} /> PDF
-                    </button>
-                    <button className="button button-ghost" type="button" onClick={downloadWordFile} disabled={!canvasText.trim()}>
-                      <Download size={16} /> Word
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-
-            </div>
-          ) : null}
-          </section>
         </div>
-      </div>
+      </section>
+
+      {activeToolPanel === 'canvas' ? (
+        <aside className="canvas-drawer" aria-label="Canvas">
+          <div className="canvas-head">
+            <h2>Canvas</h2>
+            <button
+              className="icon-btn"
+              type="button"
+              onClick={() => setActiveToolPanel(null)}
+              aria-label="Close canvas"
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <textarea
+            ref={canvasRef}
+            className="textarea canvas-base"
+            value={canvasText}
+            onChange={(event) => setCanvasText(event.target.value)}
+            placeholder="The latest assistant reply appears here. Edit it freely for letters, code, and documents."
+            rows={16}
+          />
+          <div className="canvas-actions">
+            <button className="export-button" type="button" onClick={copyCanvas} disabled={!canvasText.trim()}>
+              <Copy size={14} /> Copy
+            </button>
+            <button className="export-button" type="button" onClick={downloadTextFile} disabled={!canvasText.trim()}>
+              <Download size={14} /> TXT
+            </button>
+            <button className="export-button" type="button" onClick={downloadPdfFile} disabled={!canvasText.trim()}>
+              <Download size={14} /> PDF
+            </button>
+            <button className="export-button" type="button" onClick={downloadWordFile} disabled={!canvasText.trim()}>
+              <Download size={14} /> Word
+            </button>
+          </div>
+        </aside>
+      ) : null}
+
       {isVoiceMode ? (
         <div className="voice-room" role="dialog" aria-modal="true" aria-label="Voice conversation">
           <div className="voice-room-inner">
@@ -2179,14 +2227,14 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         </div>
       ) : null}
 
-      {threadMenuOpen && (
+      {threadMenuOpen ? (
         <div
-          className="thread-menu"
+          className="menu-popover"
           style={{ top: threadMenuY, left: threadMenuX }}
           onClick={closeThreadMenu}
         >
           <button
-            className="thread-menu-item"
+            className="menu-item"
             onClick={(event) => {
               event.stopPropagation()
               const title = window.prompt('Rename chat:')
@@ -2198,7 +2246,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             <Edit3 size={14} /> Rename
           </button>
           <button
-            className="thread-menu-item"
+            className="menu-item"
             onClick={(event) => {
               event.stopPropagation()
               void handleDuplicateThread()
@@ -2208,7 +2256,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             <Copy size={14} /> Duplicate
           </button>
           <button
-            className="thread-menu-item danger"
+            className="menu-item danger"
             onClick={(event) => {
               event.stopPropagation()
               if (window.confirm('Delete this chat? This cannot be undone.')) {
@@ -2220,15 +2268,16 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             <Trash2 size={14} /> Delete
           </button>
         </div>
-      )}
+      ) : null}
 
-      {isSettingsOpen && (
+      {isSettingsOpen ? (
         <div className="settings-dialog" onClick={() => setIsSettingsOpen(false)}>
-          <div className="settings-dialog-content" onClick={(event) => event.stopPropagation()}>
-            <div className="settings-dialog-header">
+          <div className="settings-card" onClick={(event) => event.stopPropagation()}>
+            <div className="settings-head">
               <h2>Settings</h2>
               <button
-                className="settings-dialog-close"
+                className="icon-btn"
+                type="button"
                 onClick={() => setIsSettingsOpen(false)}
                 aria-label="Close settings"
               >
@@ -2236,195 +2285,199 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
               </button>
             </div>
 
-            <div className="settings-section">
-              <div className="settings-section-title">Display</div>
-              <div className="settings-row">
-                <span className="settings-label">Theme</span>
-                <select
-                  className="settings-select"
-                  value={settings.theme ?? 'dark'}
-                  onChange={(event) => {
-                    void saveSetting('theme', event.target.value)
-                  }}
-                >
-                  <option value="dark">Dark</option>
-                  <option value="system">System</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="settings-section">
-              <div className="settings-section-title">Defaults</div>
-              <div className="settings-row">
-                <span className="settings-label">Default model</span>
-                <select
-                  className="settings-select"
-                  value={settings.defaultModel ?? DEFAULT_MODEL}
-                  onChange={(event) => {
-                    void saveSetting('defaultModel', event.target.value)
-                    setModel(event.target.value)
-                  }}
-                >
-                  {modelOptions.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="settings-row">
-                <span className="settings-label">Web search by default</span>
-                <div
-                  className={`settings-toggle${settings.webSearchDefault === 'true' ? ' active' : ''}`}
-                  onClick={() => {
-                    const next = settings.webSearchDefault !== 'true'
-                    void saveSetting('webSearchDefault', next ? 'true' : 'false')
-                    setWebSearchEnabled(next)
-                  }}
-                  role="switch"
-                  aria-checked={settings.webSearchDefault === 'true'}
-                >
-                  <div className="settings-toggle-thumb" />
+            <div className="settings-body">
+              <div className="settings-section">
+                <div className="settings-section-title">Display</div>
+                <div className="settings-row">
+                  <span className="settings-label">Theme</span>
+                  <select
+                    className="settings-select"
+                    value={settings.theme ?? 'dark'}
+                    onChange={(event) => {
+                      void saveSetting('theme', event.target.value)
+                    }}
+                  >
+                    <option value="dark">Dark</option>
+                    <option value="system">System</option>
+                  </select>
                 </div>
               </div>
-            </div>
 
-            <div className="settings-section">
-              <div className="settings-section-title">Voice</div>
-              <div className="settings-row">
-                <span className="settings-label">TTS model</span>
-                <select
-                  className="settings-select"
-                  value={settings.ttsModel ?? ttsModel}
-                  onChange={(event) => {
-                    void saveSetting('ttsModel', event.target.value)
-                    setTtsModel(event.target.value)
-                  }}
-                >
-                  {TTS_MODEL_OPTIONS.map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
+              <div className="settings-section">
+                <div className="settings-section-title">Defaults</div>
+                <div className="settings-row">
+                  <span className="settings-label">Default model</span>
+                  <select
+                    className="settings-select"
+                    value={settings.defaultModel ?? DEFAULT_MODEL}
+                    onChange={(event) => {
+                      void saveSetting('defaultModel', event.target.value)
+                      setModel(event.target.value)
+                    }}
+                  >
+                    {modelOptions.map((option) => (
+                      <option key={option.id} value={option.id}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="settings-row">
+                  <span className="settings-label">Web search by default</span>
+                  <div
+                    className={`settings-toggle${settings.webSearchDefault === 'true' ? ' active' : ''}`}
+                    onClick={() => {
+                      const next = settings.webSearchDefault !== 'true'
+                      void saveSetting('webSearchDefault', next ? 'true' : 'false')
+                      setWebSearchEnabled(next)
+                    }}
+                    role="switch"
+                    aria-checked={settings.webSearchDefault === 'true'}
+                  >
+                    <div className="settings-toggle-thumb" />
+                  </div>
+                </div>
               </div>
-            </div>
 
-            <div className="settings-section">
-              <div className="settings-section-title">Your API keys (BYOK)</div>
-              <p className="helper" style={{ marginBottom: 12 }}>
-                Optional. If set, your key is used for your chats instead of the app key — Chat and Agent
-                mode. Stored in your account settings; never shown to other users.
-              </p>
-              <div className="settings-row">
-                <span className="settings-label">Provider for new chats</span>
-                <select
-                  className="settings-select"
-                  value={settings.apiProvider ?? 'openrouter'}
-                  onChange={(event) => void saveSetting('apiProvider', event.target.value)}
-                >
-                  <option value="openrouter">OpenRouter</option>
-                  <option value="openai">OpenAI</option>
-                </select>
+              <div className="settings-section">
+                <div className="settings-section-title">Voice</div>
+                <div className="settings-row">
+                  <span className="settings-label">TTS model</span>
+                  <select
+                    className="settings-select"
+                    value={settings.ttsModel ?? ttsModel}
+                    onChange={(event) => {
+                      void saveSetting('ttsModel', event.target.value)
+                      setTtsModel(event.target.value)
+                    }}
+                  >
+                    {TTS_MODEL_OPTIONS.map((option) => (
+                      <option key={option.id} value={option.id}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
-              {(
-                [
-                  ['apiKeyOpenRouter', 'OpenRouter API key'],
-                  ['apiKeyOpenAI', 'OpenAI API key'],
-                  ['apiKeyNvidia', 'NVIDIA API key'],
-                ] as const
-              ).map(([key, label]) => (
-                <div className="settings-row" key={key}>
-                  <span className="settings-label">{label}</span>
+
+              <div className="settings-section">
+                <div className="settings-section-title">Your API keys (BYOK)</div>
+                <p className="helper" style={{ marginBottom: 12 }}>
+                  Optional. If set, your key is used for your chats instead of the app key — Chat and Agent
+                  mode. Stored in your account settings; never shown to other users.
+                </p>
+                <div className="settings-row">
+                  <span className="settings-label">Provider for new chats</span>
+                  <select
+                    className="settings-select"
+                    value={settings.apiProvider ?? 'openrouter'}
+                    onChange={(event) => void saveSetting('apiProvider', event.target.value)}
+                  >
+                    <option value="openrouter">OpenRouter</option>
+                    <option value="openai">OpenAI</option>
+                  </select>
+                </div>
+                {(
+                  [
+                    ['apiKeyOpenRouter', 'OpenRouter API key'],
+                    ['apiKeyOpenAI', 'OpenAI API key'],
+                    ['apiKeyNvidia', 'NVIDIA API key'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <div className="settings-row" key={key}>
+                    <span className="settings-label">{label}</span>
+                    <input
+                      className="settings-select"
+                      type="password"
+                      autoComplete="off"
+                      placeholder={settings[key] ? '•••••••• (saved)' : 'sk-…'}
+                      defaultValue={settings[key] ?? ''}
+                      key={`${key}-${settings[key] ?? ''}`}
+                      onBlur={(event) => {
+                        const value = event.target.value.trim()
+                        if (value && value !== settings[key]) void saveSetting(key, value)
+                      }}
+                    />
+                  </div>
+                ))}
+                <div className="settings-row">
+                  <span className="settings-label">Custom model ID</span>
                   <input
                     className="settings-select"
-                    type="password"
+                    type="text"
                     autoComplete="off"
-                    placeholder={settings[key] ? '•••••••• (saved)' : 'sk-…'}
-                    defaultValue={settings[key] ?? ''}
-                    key={`${key}-${settings[key] ?? ''}`}
+                    placeholder="e.g. openai/gpt-4o or gpt-4o-mini"
+                    defaultValue={settings.customModel ?? ''}
+                    key={`custom-${settings.customModel ?? ''}`}
                     onBlur={(event) => {
                       const value = event.target.value.trim()
-                      if (value && value !== settings[key]) void saveSetting(key, value)
+                      if (value !== (settings.customModel ?? '')) void saveSetting('customModel', value)
                     }}
                   />
                 </div>
-              ))}
-              <div className="settings-row">
-                <span className="settings-label">Custom model ID</span>
-                <input
-                  className="settings-select"
-                  type="text"
-                  autoComplete="off"
-                  placeholder="e.g. openai/gpt-4o or gpt-4o-mini"
-                  defaultValue={settings.customModel ?? ''}
-                  key={`custom-${settings.customModel ?? ''}`}
-                  onBlur={(event) => {
-                    const value = event.target.value.trim()
-                    if (value !== (settings.customModel ?? '')) void saveSetting('customModel', value)
-                  }}
-                />
+                <p className="helper">Leave custom model empty to use the model picker above. Keys save when you click away.</p>
               </div>
-              <p className="helper">Leave custom model empty to use the model picker above. Keys save when you click away.</p>
-            </div>
 
-            <div className="settings-section">
-              <div className="settings-section-title">Updates</div>
-              <button
-                className="export-button"
-                onClick={async () => {
-                  try {
-                    const r = await fetch('http://127.0.0.1:8100/update/check')
-                    const d = await r.json()
-                    if (d.updateAvailable) {
-                      setError(`Update available: v${d.latest} (you have v${d.current}). Download: ${d.url}`)
-                    } else if (d.latest) {
-                      setError(`You're on the latest version (v${d.current}).`)
-                    } else {
-                      setError(d.error || 'Update check failed.')
-                    }
-                  } catch {
-                    setError('Update check needs the local Agent service — use the desktop app, or check GitHub releases.')
-                  }
-                }}
-              >
-                <Download size={14} /> Check for updates
-              </button>
-            </div>
+              <div className="settings-section">
+                <div className="settings-section-title">Updates</div>
+                <div className="settings-actions">
+                  <button
+                    className="export-button"
+                    onClick={async () => {
+                      try {
+                        const r = await fetch('http://127.0.0.1:8100/update/check')
+                        const d = await r.json()
+                        if (d.updateAvailable) {
+                          setError(`Update available: v${d.latest} (you have v${d.current}). Download: ${d.url}`)
+                        } else if (d.latest) {
+                          setError(`You're on the latest version (v${d.current}).`)
+                        } else {
+                          setError(d.error || 'Update check failed.')
+                        }
+                      } catch {
+                        setError('Update check needs the local Agent service — use the desktop app, or check GitHub releases.')
+                      }
+                    }}
+                  >
+                    <Download size={14} /> Check for updates
+                  </button>
+                </div>
+              </div>
 
-            <div className="settings-section">
-              <div className="settings-section-title">Export conversation</div>
-              {isExporting ? (
-                <span className="helper">Preparing export…</span>
-              ) : (
-                <>
-                  <button
-                    className="export-button"
-                    onClick={() => void exportThread('json')}
-                    disabled={!chatId}
-                  >
-                    <Download size={14} /> JSON
-                  </button>
-                  <button
-                    className="export-button"
-                    onClick={() => void exportThread('markdown')}
-                    disabled={!chatId}
-                  >
-                    <Download size={14} /> Markdown
-                  </button>
-                  <button
-                    className="export-button"
-                    onClick={() => void exportThread('pdf')}
-                    disabled={!chatId}
-                  >
-                    <Download size={14} /> PDF
-                  </button>
-                </>
-              )}
+              <div className="settings-section">
+                <div className="settings-section-title">Export conversation</div>
+                {isExporting ? (
+                  <span className="helper">Preparing export…</span>
+                ) : (
+                  <div className="settings-actions">
+                    <button
+                      className="export-button"
+                      onClick={() => void exportThread('json')}
+                      disabled={!chatId}
+                    >
+                      <Download size={14} /> JSON
+                    </button>
+                    <button
+                      className="export-button"
+                      onClick={() => void exportThread('markdown')}
+                      disabled={!chatId}
+                    >
+                      <Download size={14} /> Markdown
+                    </button>
+                    <button
+                      className="export-button"
+                      onClick={() => void exportThread('pdf')}
+                      disabled={!chatId}
+                    >
+                      <Download size={14} /> PDF
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>
-      )}
+      ) : null}
     </main>
   )
 }
