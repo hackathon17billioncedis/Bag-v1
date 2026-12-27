@@ -43,6 +43,15 @@ TOOLS = [
     {"type":"function","function":{"name":"run_command","description":"Run a shell command in the workspace","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},
 ]
 
+# Toolset available for the local Ollama server (no network, purely local file/chat ops).
+OLLAMA_TOOLS = [
+    {"type":"function","function":{"name":"list_files","description":"List files under a workspace-relative dir","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
+    {"type":"function","function":{"name":"read_file","description":"Read a workspace-relative text file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
+    {"type":"function","function":{"name":"write_file","description":"Create or overwrite a workspace-relative file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
+    {"type":"function","function":{"name":"run_command","description":"Run a shell command in the workspace","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},
+    {"type":"function","function":{"name":"get_tags","description":"Query installed Ollama models and their tags","parameters":{"type":"object","properties":{"baseUrl":{"type":"string"}},"required":["baseUrl"]}}},
+]
+
 def exec_tool(name, args, workspace, mode="build"):
     if mode == "plan" and name in ("write_file", "run_command"):
         return "plan mode: write_file and run_command are disabled; propose the change instead"
@@ -68,7 +77,11 @@ def exec_tool(name, args, workspace, mode="build"):
     return "unknown tool"
 
 def call_model(provider, key, model, messages, base_url=None, tool_list=None):
-    body = json.dumps({"model": model, "messages": messages, "tools": tool_list if tool_list is not None else TOOLS, "temperature": 0.2}).encode()
+    # Ollama runs a local chat server; give it its own lightweight file/chat toolset.
+    tool_list = (
+        tool_list if tool_list is not None else (OLLAMA_TOOLS if provider == 'ollama' else TOOLS)
+    )
+    body = json.dumps({"model": model, "messages": messages, "tools": tool_list, "temperature": 0.2}).encode()
     if provider == "ollama":
         url = (base_url or "http://127.0.0.1:11434").rstrip("/") + "/v1/chat/completions"
         headers = {"Content-Type": "application/json"}
