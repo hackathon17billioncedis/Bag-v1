@@ -12,7 +12,6 @@ import {
   Download,
   Edit3,
   LoaderCircle,
-  Lock,
   LogOut,
   Menu,
   MessageSquare,
@@ -1665,9 +1664,6 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         <nav className="sidebar-nav" aria-label="Workspace">
           <a href="/memory">
             <Brain size={15} /> Memory
-          </a>
-          <a href="/admin">
-            <Lock size={15} /> Admin
           </a>
         </nav>
 
