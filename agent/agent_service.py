@@ -8,6 +8,7 @@ Tools: list_files, read_file, write_file, run_command.
 """
 import json, os, subprocess, urllib.request, urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
 
 PORT = 8100
 MAX_ITERS = 50
