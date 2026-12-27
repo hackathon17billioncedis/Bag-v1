@@ -1767,6 +1767,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             <div className="brand-logo" aria-hidden="true">
               <Image src="/Bag-v1.png" alt="" width={30} height={30} priority />
             </div>
+            <span className="brand-name">BAG-V1</span>
 
             <button
               className="icon-btn"
