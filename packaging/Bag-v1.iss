@@ -1,7 +1,7 @@
 ; Bag-v1 Desktop installer (Inno Setup 6). Ships ONLY the Tauri exe + icon.
 ; Secrets/DATABASE_URL are never bundled. Service install is a separate admin step.
 #define MyAppName "Bag-v1"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppExeName "bag-v1.exe"
 
 [Setup]

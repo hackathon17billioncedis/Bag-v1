@@ -1,6 +1,6 @@
 [package]
 name = "bag-v1"
-version = "1.0.0"
+version = "1.0.1"
 description = "Bag-v1 desktop (Tauri 2 shell over the local Next.js + Agent services)"
 authors = ["Bag-v1"]
 edition = "2021"

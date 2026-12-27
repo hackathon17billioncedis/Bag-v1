@@ -25,7 +25,7 @@ def _load_env():
                     os.environ.setdefault(k.strip(), v.strip())
             break
 _load_env()
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 UPDATE_REPO = "hackathon17billioncedis/Bag-v1"
 UPDATE_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 
