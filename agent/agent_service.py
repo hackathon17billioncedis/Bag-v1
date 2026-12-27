@@ -82,25 +82,92 @@ def call_model(provider, key, model, messages, base_url=None, tool_list=None):
 PLAN_TOOLS = [t for t in TOOLS if t["function"]["name"] in ("list_files", "read_file")]
 
 def pick_folder(initial_dir=""):
-    # Run the WinForms picker in its own STA PowerShell process. tkinter needs the
-    # main thread and can render behind the Tauri window; a child dialog is topmost.
+    # WinForms picker in its own STA PowerShell process. A background process has no
+    # foreground rights, so the dialog opens behind the app; a WinForms timer ticks
+    # inside the modal loop and forces our dialog window to the front.
+    import base64
     initial = (initial_dir or os.path.expanduser("~")).replace("'", "''")
-    script = (
-        "Add-Type -AssemblyName System.Windows.Forms;"
-        "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
-        "$d.Description = 'Choose the workspace folder for Agent mode';"
-        "$d.ShowNewFolderButton = $true;"
-        f"if (Test-Path -LiteralPath '{initial}') {{ $d.SelectedPath = '{initial}' }};"
-        "$f = New-Object System.Windows.Forms.Form;"
-        "$f.TopMost = $true; $f.ShowInTaskbar = $false; $f.Opacity = 0;"
-        "$f.StartPosition = 'Manual'; $f.Location = New-Object System.Drawing.Point(-2000,-2000);"
-        "$f.Show(); $f.Activate();"
-        "if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) };"
-        "$f.Close()"
-    )
+    script = r"""
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class PickerWin {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
+  [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr h);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  public static void Focus(IntPtr h) {
+    // Background processes cannot steal focus normally; attach to the foreground
+    // thread and tap Alt to release the foreground lock, then activate.
+    uint dummy;
+    uint fgThread = GetWindowThreadProcessId(GetForegroundWindow(), out dummy);
+    uint myThread = GetCurrentThreadId();
+    AttachThreadInput(myThread, fgThread, true);
+    keybd_event(0x12, 0, 0, UIntPtr.Zero);
+    ShowWindow(h, 9);
+    SetWindowPos(h, new IntPtr(-1), 0, 0, 0, 0, 0x0003);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
+    SetFocus(h);
+    keybd_event(0x12, 0, 2, UIntPtr.Zero);
+    AttachThreadInput(myThread, fgThread, false);
+  }
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc p, IntPtr l);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentProcessId();
+  public static IntPtr FindDialog() {
+    IntPtr found = IntPtr.Zero;
+    uint me = GetCurrentProcessId();
+    EnumWindows((h, l) => {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p != me || !IsWindowVisible(h)) return true;
+      var sb = new System.Text.StringBuilder(128);
+      GetClassName(h, sb, 128);
+      if (sb.ToString() == "#32770") { found = h; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+'@
+$d = New-Object System.Windows.Forms.FolderBrowserDialog
+$d.Description = 'Choose the workspace folder for Agent mode'
+$d.ShowNewFolderButton = $true
+if (Test-Path -LiteralPath '__INITIAL__') { $d.SelectedPath = '__INITIAL__' }
+$f = New-Object System.Windows.Forms.Form
+$f.TopMost = $true; $f.ShowInTaskbar = $false; $f.Opacity = 0
+$f.StartPosition = 'Manual'; $f.Location = New-Object System.Drawing.Point(-2000, -2000)
+$f.Show()
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 150
+$attempts = 0
+$timer.Add_Tick({
+  $script:attempts++
+  $h = [PickerWin]::FindDialog()
+  if ($h -ne [IntPtr]::Zero) {
+    [PickerWin]::Focus($h)
+    if ($script:attempts -gt 8) { $timer.Stop() }
+  }
+})
+$timer.Start()
+$result = $d.ShowDialog($f)
+$timer.Stop()
+if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) }
+$f.Close()
+""".replace("__INITIAL__", initial)
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     p = subprocess.run(
-        ["powershell", "-NoProfile", "-STA", "-Command", script],
+        ["powershell", "-NoProfile", "-STA", "-EncodedCommand", encoded],
         capture_output=True, text=True, timeout=600, creationflags=creationflags,
     )
     return p.stdout.strip()
