@@ -89,6 +89,21 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(obj).encode())
 
     def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/files":
+            qs = parse_qs(parsed.query)
+            workspace = (qs.get("workspace") or [""])[0]
+            sub = (qs.get("path") or ["."])[0]
+            try:
+                target = os.path.join(workspace, sub) if workspace else sub
+                entries = []
+                for name in sorted(os.listdir(target))[:300]:
+                    full = os.path.join(target, name)
+                    entries.append({"name": name, "type": "dir" if os.path.isdir(full) else "file",
+                                    "size": os.path.getsize(full) if os.path.isfile(full) else None})
+                return self._json({"workspace": workspace, "path": sub, "entries": entries})
+            except Exception as e:
+                return self._json({"error": str(e)}, 400)
         if self.path == "/health":
             self._json({"status": "ok", "port": PORT, "version": VERSION})
         elif self.path == "/version":

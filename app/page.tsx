@@ -187,6 +187,9 @@ export default function HomePage() {
   const [workspace, setWorkspace] = useState('')
   const [agentLog, setAgentLog] = useState('')
   const [agentStatus, setAgentStatus] = useState('')
+  const [agentRuns, setAgentRuns] = useState<Array<{ prompt: string; reply: string; log: Array<{ tool: string; args: Record<string, unknown> }>; status: string }>>([])
+  const [agentFiles, setAgentFiles] = useState<Array<{ name: string; type: string; size: number | null }>>([])
+  const agentAbortRef = useRef<AbortController | null>(null)
 
   // Thread context menu (rename / duplicate / delete)
   const [threadMenuOpen, setThreadMenuOpen] = useState(false)
@@ -1017,6 +1020,8 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
       setIsSending(true)
       setIsThinking(true)
       setAgentStatus('Agent working…')
+      const controller = new AbortController()
+      agentAbortRef.current = controller
       try {
         const provider = settings.apiProvider === 'openai' ? 'openai' : 'openrouter'
         const apiKey =
@@ -1027,10 +1032,19 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ provider, apiKey, model, prompt: messageText, workspace: workspace || undefined }),
+          signal: controller.signal,
         })
         const payload = await response.json()
         setAgentLog(JSON.stringify(payload.log ?? [], null, 1))
         setAgentStatus(payload.status ?? '')
+        setAgentRuns((prev) => [{ prompt: messageText, reply: payload.reply || payload.error || '', log: payload.log ?? [], status: payload.status ?? '' }, ...prev])
+        if (workspace) {
+          try {
+            const filesResponse = await fetch(`http://127.0.0.1:8100/files?workspace=${encodeURIComponent(workspace)}`)
+            const filesPayload = await filesResponse.json()
+            setAgentFiles(Array.isArray(filesPayload.entries) ? filesPayload.entries : [])
+          } catch {}
+        }
         const reply = payload.reply || payload.error || 'Agent finished.'
         setMessages([...nextMessages, { role: 'assistant', content: reply }])
         setCanvasText(reply)
@@ -1690,10 +1704,11 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                   <button type="button" className={mode === 'agent' ? 'on agent' : ''} onClick={() => setMode('agent')}>🤖 Agent</button>
                 </div>
                 {mode === 'agent' ? (
-                  <div style={{ marginTop: 8, display: 'grid', gap: 6, maxWidth: 520 }}>
-                    <input className="control" placeholder="Workspace folder (e.g. C:\Users\Bag-5\Desktop\my-project)" value={workspace} onChange={(e) => setWorkspace(e.target.value)} />
-                    <span className="helper">{agentStatus || 'Agent builds locally with the model above + your Settings BYOK key. Desktop only.'}</span>
-                    {agentLog ? <pre className="log" style={{ margin: 0 }}>{agentLog}</pre> : null}
+                  <div className="agent-toolbar">
+                    <span className={`agent-dot${isSending ? ' running' : ''}`} />
+                    <input className="control agent-workspace" placeholder="Workspace folder (e.g. C:\Users\Bag-5\Desktop\my-project)" value={workspace} onChange={(e) => setWorkspace(e.target.value)} />
+                    <span className="helper">{agentStatus || 'idle'}</span>
+                    <button type="button" className="button button-danger" disabled={!isSending} onClick={() => agentAbortRef.current?.abort()}>Stop</button>
                   </div>
                 ) : null}
               </div>
@@ -1784,6 +1799,36 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
               </div>
             ) : null}
           </div>
+
+          {mode === 'agent' ? (
+            <div className="agent-harness">
+              <div className="agent-timeline">
+                <div className="agent-pane-title">Tasks</div>
+                {agentRuns.length === 0 ? (
+                  <p className="helper">No agent runs yet. Describe a build task below — tool calls will appear here as cards.</p>
+                ) : agentRuns.map((run, i) => (
+                  <article key={i} className="agent-run">
+                    <div className="agent-run-prompt">{run.prompt}</div>
+                    <div className="agent-run-tools">
+                      {run.log.length === 0 ? <span className="helper">no tool calls</span> : run.log.map((call, j) => (
+                        <div key={j} className="agent-tool"><span className="agent-tool-name">{call.tool}</span><span className="agent-tool-args">{JSON.stringify(call.args).slice(0, 160)}</span></div>
+                      ))}
+                    </div>
+                    {run.reply ? <div className="agent-run-reply">{run.reply}</div> : null}
+                    <div className="helper">{run.status}</div>
+                  </article>
+                ))}
+              </div>
+              <div className="agent-inspector">
+                <div className="agent-pane-title">Workspace</div>
+                {agentFiles.length === 0 ? <p className="helper">Run a task to populate the file list.</p> : (
+                  <ul className="agent-files">{agentFiles.map((f) => <li key={f.name}><span>{f.type === 'dir' ? '📁' : '📄'} {f.name}</span><span className="helper">{f.size !== null && f.size !== undefined ? `${f.size} B` : ''}</span></li>)}</ul>
+                )}
+                <div className="agent-pane-title">Raw log</div>
+                <pre className="log">{agentLog || '—'}</pre>
+              </div>
+            </div>
+          ) : null}
 
           <div className="messages">
             {messages.length === 0 ? (

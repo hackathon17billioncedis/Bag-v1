@@ -3502,3 +3502,20 @@ body {
 .seg button.on{background:var(--primary);color:#fff}
 .seg button.on.agent{background:#7c3aed}
 .log{font:12px Consolas,monospace;color:#a5b4fc;background:#0d1117;border:1px solid var(--border);border-radius:8px;padding:10px;white-space:pre-wrap;max-height:200px;overflow:auto}
+
+.agent-toolbar{display:flex;align-items:center;gap:10px;margin-top:10px;flex-wrap:wrap}
+.agent-workspace{min-width:340px;flex:1}
+.agent-dot{width:9px;height:9px;border-radius:50%;background:#555;flex:none}
+.agent-dot.running{background:#22c55e;box-shadow:0 0 8px #22c55e}
+.agent-harness{display:grid;grid-template-columns:1fr 320px;gap:14px;padding:14px 20px;border-bottom:1px solid var(--border)}
+.agent-pane-title{font-size:11px;text-transform:uppercase;letter-spacing:.14em;color:var(--muted);margin-bottom:8px}
+.agent-run{border:1px solid var(--border);border-radius:10px;background:var(--panel2);padding:12px;margin-bottom:10px}
+.agent-run-prompt{font-weight:600;margin-bottom:8px}
+.agent-run-tools{display:grid;gap:6px;margin-bottom:8px}
+.agent-tool{display:flex;gap:8px;align-items:baseline;font:12px Consolas,monospace;background:#0d1117;border:1px solid var(--border);border-radius:6px;padding:6px 8px}
+.agent-tool-name{color:#8f79ff;font-weight:700}
+.agent-tool-args{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-run-reply{white-space:pre-wrap;line-height:1.45}
+.agent-files{list-style:none;margin:0 0 12px;padding:0;display:grid;gap:4px;font-size:13px}
+.agent-files li{display:flex;justify-content:space-between;gap:8px}
+@media(max-width:900px){.agent-harness{grid-template-columns:1fr}}
