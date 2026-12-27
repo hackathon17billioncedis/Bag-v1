@@ -330,6 +330,34 @@ a {
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset;
 }
 
+.auth-methods {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  margin: -6px 0 16px;
+}
+
+.auth-methods button {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--faint);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 99px;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.auth-methods button:hover {
+  color: var(--text);
+}
+
+.auth-methods button.on {
+  background: var(--panel-2);
+  border-color: var(--border);
+  color: var(--text);
+}
+
 .auth-form h3 {
   font-size: 15.5px;
   margin: 0 0 4px;

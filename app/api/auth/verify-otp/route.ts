@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import { AUTH_COOKIE_NAME, createSessionToken, validateOTP } from '@/lib/auth'
+import { AUTH_COOKIE_NAME, createSessionToken, deriveUserId, validateOTP } from '@/lib/auth'
 
 type VerifyOTPRequest = {
   email?: string
@@ -40,7 +40,7 @@ export async function POST(request: Request) {
 
     const name = email.split('@')[0] || email
     const user = {
-      id: `user_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
+      id: deriveUserId(email),
       email,
       name,
       picture: null,

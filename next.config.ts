@@ -14,6 +14,14 @@ const nextConfig: NextConfig = {
           { key: 'Cross-Origin-Embedder-Policy', value: 'require-corp' },
         ],
       },
+      {
+        // The desktop shell (WebView2) caches aggressively. Never let it hold
+        // an old HTML document that points at chunk hashes from a prior build.
+        source: '/((?!_next/static|_next/image).*)',
+        headers: [
+          { key: 'Cache-Control', value: 'no-store, max-age=0' },
+        ],
+      },
     ]
   },
 }

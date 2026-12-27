@@ -33,6 +33,7 @@ import {
 } from 'lucide-react'
 import Image from 'next/image'
 import { EmailOTPAuth } from '@/components/email-otp-auth'
+import { PasswordAuth } from '@/components/password-auth'
 import { apiUrl } from '@/lib/client-config'
 import type { SessionUser } from '@/lib/auth'
 import {
@@ -184,6 +185,9 @@ export default function HomePage() {
   const [attachments, setAttachments] = useState<UploadedFile[]>([])
   const [canvasText, setCanvasText] = useState('')
   const [authMode, setAuthMode] = useState<'sign-in' | 'sign-up'>('sign-in')
+  const [authMethod, setAuthMethod] = useState<'code' | 'password'>('code')
+  const [newPassword, setNewPassword] = useState('')
+  const [passwordStatus, setPasswordStatus] = useState('')
 
   // Settings (persisted to Neon)
   const [settings, setSettings] = useState<Record<string, string>>({})
@@ -1586,15 +1590,47 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
               Sign up
             </button>
           </div>
-          <EmailOTPAuth
-            className="auth-form"
-            fullWidth
-            onSuccess={async (signedInUser) => {
-              setSessionUser(signedInUser)
-              setUserId(signedInUser.id)
-              window.location.reload()
-            }}
-          />
+          <div className="auth-methods" role="tablist" aria-label="Sign-in method">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMethod === 'code'}
+              className={authMethod === 'code' ? 'on' : ''}
+              onClick={() => setAuthMethod('code')}
+            >
+              Email code
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMethod === 'password'}
+              className={authMethod === 'password' ? 'on' : ''}
+              onClick={() => setAuthMethod('password')}
+            >
+              Password
+            </button>
+          </div>
+          {authMethod === 'code' ? (
+            <EmailOTPAuth
+              className="auth-form"
+              fullWidth
+              onSuccess={async (signedInUser) => {
+                setSessionUser(signedInUser)
+                setUserId(signedInUser.id)
+                window.location.reload()
+              }}
+            />
+          ) : (
+            <PasswordAuth
+              className="auth-form"
+              fullWidth
+              onSuccess={async (signedInUser) => {
+                setSessionUser(signedInUser)
+                setUserId(signedInUser.id)
+                window.location.reload()
+              }}
+            />
+          )}
           <p className="auth-foot">
             Passwordless email code · {authMode === 'sign-up' ? 'New accounts are created on first sign-in.' : 'Your history syncs to this account.'}
           </p>
@@ -2416,6 +2452,55 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                   />
                 </div>
                 <p className="helper">Leave custom model empty to use the model picker above. Keys save when you click away.</p>
+              </div>
+
+              <div className="settings-section">
+                <div className="settings-section-title">Password</div>
+                <p className="helper" style={{ marginBottom: 10 }}>
+                  Set a password to sign in without waiting for an email code. Minimum 8 characters.
+                </p>
+                <div className="settings-row">
+                  <span className="settings-label">New password</span>
+                  <input
+                    className="settings-select"
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder="At least 8 characters"
+                    value={newPassword}
+                    onChange={(event) => {
+                      setNewPassword(event.target.value)
+                      setPasswordStatus('')
+                    }}
+                  />
+                </div>
+                <div className="settings-actions">
+                  <button
+                    className="export-button"
+                    type="button"
+                    disabled={newPassword.length < 8}
+                    onClick={async () => {
+                      try {
+                        const response = await fetch(apiUrl('/api/auth/password'), {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ action: 'set', password: newPassword }),
+                        })
+                        const payload = await response.json().catch(() => ({}))
+                        if (!response.ok) {
+                          setPasswordStatus(payload.error || 'Could not save password.')
+                          return
+                        }
+                        setNewPassword('')
+                        setPasswordStatus('Password saved.')
+                      } catch {
+                        setPasswordStatus('Could not save password.')
+                      }
+                    }}
+                  >
+                    Save password
+                  </button>
+                  {passwordStatus ? <span className="helper">{passwordStatus}</span> : null}
+                </div>
               </div>
 
               <div className="settings-section">

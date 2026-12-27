@@ -63,6 +63,91 @@ export async function createSessionToken(user: SessionUser) {
     .sign(new TextEncoder().encode(getAuthSecret()))
 }
 
+/** Deterministic user id per email so history survives every sign-in method. */
+export function deriveUserId(email: string): string {
+  const digest = crypto.createHash('sha256').update(email.trim().toLowerCase()).digest('hex')
+  return `user_${digest.slice(0, 16)}`
+}
+
+const PASSWORD_SCHEME = 'scrypt'
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex')
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex')
+  return `${PASSWORD_SCHEME}$${salt}$${derived}`
+}
+
+export function verifyPasswordHash(password: string, stored: string): boolean {
+  const parts = stored.split('$')
+  if (parts.length !== 3 || parts[0] !== PASSWORD_SCHEME) {
+    return false
+  }
+  const [, salt, hash] = parts
+  if (!salt || !hash) {
+    return false
+  }
+  try {
+    const expected = Buffer.from(hash, 'hex')
+    const actual = crypto.scryptSync(password, salt, 64)
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual)
+  } catch {
+    return false
+  }
+}
+
+export async function ensurePasswordTable(): Promise<boolean> {
+  const sql = await getSql()
+  if (!sql) {
+    return false
+  }
+  try {
+    await sql`
+      CREATE TABLE IF NOT EXISTS bag_user_password (
+        email TEXT PRIMARY KEY,
+        password_hash TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function setUserPassword(email: string, password: string): Promise<boolean> {
+  const sql = await getSql()
+  if (!sql) {
+    throw new Error('Database is not configured.')
+  }
+  await ensurePasswordTable()
+  const passwordHash = hashPassword(password)
+  const normalized = email.trim().toLowerCase()
+  await sql`
+    INSERT INTO bag_user_password (email, password_hash, updated_at)
+    VALUES (${normalized}, ${passwordHash}, now())
+    ON CONFLICT (email)
+    DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = now()
+  `
+  return true
+}
+
+export async function verifyUserPassword(email: string, password: string): Promise<boolean> {
+  const sql = await getSql()
+  if (!sql) {
+    throw new Error('Database is not configured.')
+  }
+  await ensurePasswordTable()
+  const normalized = email.trim().toLowerCase()
+  const rows = await sql<{ password_hash: string }[]>`
+    SELECT password_hash FROM bag_user_password WHERE email = ${normalized}
+  `
+  const stored = rows[0]?.password_hash
+  if (!stored) {
+    return false
+  }
+  return verifyPasswordHash(password, stored)
+}
+
 export function generateOTP(): string {
   return crypto.randomInt(100000, 999999).toString()
 }
