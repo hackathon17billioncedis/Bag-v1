@@ -1767,7 +1767,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             <div className="brand-logo" aria-hidden="true">
               <Image src="/Bag-v1.png" alt="" width={30} height={30} priority />
             </div>
-            <span className="brand-name">Bag-v1, created by Fred Bagini, Evans Abekah, Randy Lomoko &amp; Joshua Tagoe</span>
+
             <button
               className="icon-btn"
               type="button"
