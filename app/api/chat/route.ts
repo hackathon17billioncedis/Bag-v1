@@ -74,6 +74,9 @@ function resolveModel(model: string | undefined, isSignedIn: boolean) {
   }
 
   const requestedModel = normalizeModelId(model?.trim() || DEFAULT_MODEL)
+  if (requestedModel.startsWith('ollama:')) {
+    return requestedModel
+  }
   return MODEL_OPTIONS.some((option) => option.id === requestedModel) ? requestedModel : DEFAULT_MODEL
 }
 
@@ -115,19 +118,25 @@ export async function POST(request: Request) {
     : {}
   const customModel = userSettings.customModel?.trim() || ''
   const effectiveModel = customModel && sessionUser ? customModel : model
+  const isOllama = effectiveModel.startsWith('ollama:')
+  const ollamaModel = isOllama ? effectiveModel.slice('ollama:'.length) : ''
+  const ollamaBaseUrl = (userSettings.ollamaBaseUrl?.trim() || 'http://127.0.0.1:11434').replace(/\/+$/, '')
   const isNvidia = isNvidiaChatModel(effectiveModel)
   const useOpenAI =
     !isNvidia &&
+    !isOllama &&
     (userSettings.apiProvider === 'openai' || effectiveModel.startsWith('openai/')) &&
     Boolean(userSettings.apiKeyOpenAI?.trim())
 
-  const apiKey = isNvidia
-    ? userSettings.apiKeyNvidia?.trim() || process.env.NVIDIA_API_KEY
-    : useOpenAI
-      ? userSettings.apiKeyOpenAI?.trim()
-      : userSettings.apiKeyOpenRouter?.trim() || process.env.OPENROUTER_API_KEY
+  const apiKey = isOllama
+    ? ''
+    : isNvidia
+      ? userSettings.apiKeyNvidia?.trim() || process.env.NVIDIA_API_KEY
+      : useOpenAI
+        ? userSettings.apiKeyOpenAI?.trim()
+        : userSettings.apiKeyOpenRouter?.trim() || process.env.OPENROUTER_API_KEY
 
-  if (!apiKey) {
+  if (!apiKey && !isOllama) {
     return NextResponse.json(
       {
         error: isNvidia
@@ -144,7 +153,7 @@ export async function POST(request: Request) {
   const appName = process.env.APP_NAME ?? 'Bag-v1'
 
   const payload = {
-    model: effectiveModel,
+    model: isOllama ? ollamaModel : effectiveModel,
     messages: [
       {
         role: 'system',
@@ -156,23 +165,27 @@ export async function POST(request: Request) {
     ],
     temperature: 0.7,
     max_tokens: 1200,
-    ...(webSearchEnabled && !isNvidia && !useOpenAI
+    ...(webSearchEnabled && !isNvidia && !useOpenAI && !isOllama
       ? {
           tools: [{ type: 'openrouter:web_search' }],
         }
       : {}),
   }
 
-  const apiUrl = isNvidia
+  const apiUrl = isOllama
+    ? `${ollamaBaseUrl}/v1/chat/completions`
+    : isNvidia
     ? `${NVIDIA_BASE_URL}/chat/completions`
     : useOpenAI
       ? 'https://api.openai.com/v1/chat/completions'
       : OPENROUTER_URL
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${apiKey}`,
     'Content-Type': 'application/json',
   }
-  if (!isNvidia && !useOpenAI) {
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`
+  }
+  if (!isNvidia && !useOpenAI && !isOllama) {
     headers['HTTP-Referer'] = siteUrl
     headers['X-Title'] = appName
   }
@@ -181,7 +194,19 @@ export async function POST(request: Request) {
     method: 'POST',
     headers,
     body: JSON.stringify({ ...payload, stream: true }),
+  }).catch((error: unknown) => {
+    if (isOllama) {
+      return null
+    }
+    throw error
   })
+
+  if (!response) {
+    return NextResponse.json(
+      { error: `Could not reach Ollama at ${ollamaBaseUrl}. Is \`ollama serve\` running?` },
+      { status: 502 },
+    )
+  }
 
   if (!response.ok) {
     const errorText = await response.text()

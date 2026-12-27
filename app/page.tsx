@@ -22,6 +22,7 @@ import {
   Paperclip,
   PhoneOff,
   Plus,
+  RefreshCcw,
   Search,
   Settings,
   Square,
@@ -196,6 +197,9 @@ export default function HomePage() {
   const [workspace, setWorkspace] = useState('')
   const [isDesktopShell, setIsDesktopShell] = useState(false)
   const [isPickingFolder, setIsPickingFolder] = useState(false)
+  const [agentMode, setAgentMode] = useState<'plan' | 'build'>('build')
+  const [newOllamaModel, setNewOllamaModel] = useState('')
+  const [ollamaStatus, setOllamaStatus] = useState('')
   const [agentLog, setAgentLog] = useState('')
   const [agentStatus, setAgentStatus] = useState('')
   const [agentRuns, setAgentRuns] = useState<Array<{ prompt: string; reply: string; log: Array<{ tool: string; args: Record<string, unknown> }>; status: string }>>([])
@@ -231,8 +235,28 @@ export default function HomePage() {
   const voiceModeRef = useRef(false)
   const voiceSessionRef = useRef(0)
 
-  const currentModel = useMemo(() => getModelOption(model), [model])
-  const modelOptions = useMemo(() => getModelOptions(), [])
+  const ollamaModelOptions = useMemo<ModelOption[]>(() => {
+    const names = (settings.ollamaModels ?? '')
+      .split(',')
+      .map((name) => name.trim())
+      .filter(Boolean)
+    return names.map((name) => ({
+      id: `ollama:${name}`,
+      label: `${name} (Ollama)`,
+      category: 'Ollama',
+      description: 'Local model served by Ollama on this machine.',
+      bestFor: 'Local / private',
+    }))
+  }, [settings.ollamaModels])
+
+  const modelOptions = useMemo(
+    () => [...getModelOptions(), ...ollamaModelOptions],
+    [ollamaModelOptions],
+  )
+  const currentModel = useMemo(
+    () => modelOptions.find((option) => option.id === model) ?? getModelOption(model),
+    [model, modelOptions],
+  )
   const canUseAdvancedTools = Boolean(sessionUser)
   const visibleModelOptions = useMemo(
     () => (canUseAdvancedTools ? modelOptions : [getModelOption(DEFAULT_MODEL)]),
@@ -369,18 +393,75 @@ export default function HomePage() {
   }, [])
 
   const pickWorkspaceFolder = async () => {
-    const tauri = (window as unknown as { __TAURI__?: { core?: { invoke?: (cmd: string) => Promise<unknown> } } }).__TAURI__
-    if (!tauri?.core?.invoke) return
     setIsPickingFolder(true)
+    setError('')
     try {
-      const picked = await tauri.core.invoke('pick_workspace_folder')
-      if (typeof picked === 'string' && picked.trim()) {
-        setWorkspace(picked.trim())
+      const response = await fetch('http://127.0.0.1:8100/pick-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ initialDir: workspace || undefined }),
+      })
+      const payload = (await response.json().catch(() => ({}))) as { path?: string; error?: string }
+      if (!response.ok || payload.error) {
+        setError(payload.error || 'Could not open the folder picker.')
+        return
+      }
+      if (payload.path) {
+        setWorkspace(payload.path)
       }
     } catch {
-      // Picker unavailable/cancelled — keep the typed path as fallback.
+      setError('Folder picker needs the local Agent service (127.0.0.1:8100).')
     } finally {
       setIsPickingFolder(false)
+    }
+  }
+
+  const addOllamaModel = async (rawName: string) => {
+    const name = rawName.trim()
+    if (!name) return
+    const existing = (settings.ollamaModels ?? '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean)
+    if (existing.includes(name)) {
+      setNewOllamaModel('')
+      return
+    }
+    await saveSetting('ollamaModels', [...existing, name].join(','))
+    setNewOllamaModel('')
+  }
+
+  const removeOllamaModel = async (name: string) => {
+    const next = (settings.ollamaModels ?? '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter((item) => item && item !== name)
+    await saveSetting('ollamaModels', next.join(','))
+  }
+
+  const fetchOllamaModels = async () => {
+    setOllamaStatus('Fetching from Ollama…')
+    try {
+      const response = await fetch(apiUrl('/api/ollama/models'))
+      const payload = (await response.json().catch(() => ({}))) as { models?: string[]; error?: string }
+      if (!response.ok) {
+        setOllamaStatus(payload.error || 'Could not reach Ollama.')
+        return
+      }
+      const found = payload.models ?? []
+      if (found.length === 0) {
+        setOllamaStatus('Ollama is running but has no models yet (try: ollama pull llama3.2).')
+        return
+      }
+      const existing = (settings.ollamaModels ?? '')
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean)
+      const merged = Array.from(new Set([...existing, ...found]))
+      await saveSetting('ollamaModels', merged.join(','))
+      setOllamaStatus(`Added ${merged.length - existing.length} new model(s) from Ollama.`)
+    } catch {
+      setOllamaStatus('Could not reach the Ollama endpoint.')
     }
   }
 
@@ -1055,15 +1136,31 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
       const controller = new AbortController()
       agentAbortRef.current = controller
       try {
-        const provider = settings.apiProvider === 'openai' ? 'openai' : 'openrouter'
+        const isOllamaModel = model.startsWith('ollama:')
+        const provider = isOllamaModel || settings.apiProvider === 'ollama'
+          ? 'ollama'
+          : settings.apiProvider === 'openai'
+            ? 'openai'
+            : 'openrouter'
         const apiKey =
-          provider === 'openai'
-            ? settings.apiKeyOpenAI ?? ''
-            : settings.apiKeyOpenRouter ?? ''
+          provider === 'ollama'
+            ? ''
+            : provider === 'openai'
+              ? settings.apiKeyOpenAI ?? ''
+              : settings.apiKeyOpenRouter ?? ''
+        const agentModel = isOllamaModel ? model.slice('ollama:'.length) : model
         const response = await fetch('http://127.0.0.1:8100/agent/run', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ provider, apiKey, model, prompt: messageText, workspace: workspace || undefined }),
+          body: JSON.stringify({
+            provider,
+            apiKey,
+            model: agentModel,
+            baseUrl: settings.ollamaBaseUrl || 'http://127.0.0.1:11434',
+            mode: agentMode,
+            prompt: messageText,
+            workspace: workspace || undefined,
+          }),
           signal: controller.signal,
         })
         const payload = await response.json()
@@ -2008,26 +2105,46 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             {mode === 'agent' ? (
               <div className="agent-bar">
                 <span className={`agent-dot${isSending ? ' running' : ''}`} />
+                <div className="agent-mode-tabs" role="tablist" aria-label="Agent mode">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={agentMode === 'plan'}
+                    className={agentMode === 'plan' ? 'on' : ''}
+                    onClick={() => setAgentMode('plan')}
+                    title="Read-only investigation: lists and reads files, proposes a plan"
+                  >
+                    Plan
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={agentMode === 'build'}
+                    className={agentMode === 'build' ? 'on' : ''}
+                    onClick={() => setAgentMode('build')}
+                    title="Full tools: reads, writes files and runs commands in the workspace"
+                  >
+                    Build
+                  </button>
+                </div>
                 <span className="agent-bar-label">Workspace</span>
                 <input
                   className="agent-workspace"
-                  placeholder="C:\\Users\\Bag-5\\Desktop\\my-project"
+                  placeholder="Pick a folder on this machine…"
                   title={workspace || undefined}
                   value={workspace}
                   readOnly={isDesktopShell}
                   onChange={(event) => setWorkspace(event.target.value)}
                 />
-                {isDesktopShell ? (
-                  <button
-                    type="button"
-                    className="button button-ghost"
-                    disabled={isPickingFolder}
-                    onClick={() => void pickWorkspaceFolder()}
-                    title="Pick a folder on this machine"
-                  >
-                    <FolderOpen size={14} /> {isPickingFolder ? 'Picking…' : 'Browse…'}
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  className="button button-ghost"
+                  disabled={isPickingFolder}
+                  onClick={() => void pickWorkspaceFolder()}
+                  title="Pick a folder on this machine"
+                >
+                  <FolderOpen size={14} /> {isPickingFolder ? 'Picking…' : 'Browse…'}
+                </button>
                 <span className="agent-status-text">{agentStatus || 'idle'}</span>
                 <button
                   type="button"
@@ -2444,6 +2561,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                   >
                     <option value="openrouter">OpenRouter</option>
                     <option value="openai">OpenAI</option>
+                    <option value="ollama">Ollama (local)</option>
                   </select>
                 </div>
                 {(
@@ -2485,6 +2603,80 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                   />
                 </div>
                 <p className="helper">Leave custom model empty to use the model picker above. Keys save when you click away.</p>
+              </div>
+
+              <div className="settings-section">
+                <div className="settings-section-title">Ollama (local models)</div>
+                <p className="helper" style={{ marginBottom: 12 }}>
+                  Run models on this machine with Ollama. Added models appear in the model picker under
+                  “Ollama” for both Chat and Agent mode. No API key needed.
+                </p>
+                <div className="settings-row">
+                  <span className="settings-label">Ollama base URL</span>
+                  <input
+                    className="settings-select"
+                    type="text"
+                    autoComplete="off"
+                    placeholder="http://127.0.0.1:11434"
+                    defaultValue={settings.ollamaBaseUrl ?? ''}
+                    key={`ollama-url-${settings.ollamaBaseUrl ?? ''}`}
+                    onBlur={(event) => {
+                      const value = event.target.value.trim()
+                      if (value !== (settings.ollamaBaseUrl ?? '')) void saveSetting('ollamaBaseUrl', value)
+                    }}
+                  />
+                </div>
+                <div className="settings-row">
+                  <span className="settings-label">Add model</span>
+                  <input
+                    className="settings-select"
+                    type="text"
+                    autoComplete="off"
+                    placeholder="e.g. llama3.2 or qwen2.5-coder:7b"
+                    value={newOllamaModel}
+                    onChange={(event) => setNewOllamaModel(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault()
+                        void addOllamaModel(newOllamaModel)
+                      }
+                    }}
+                  />
+                </div>
+                <div className="settings-actions">
+                  <button
+                    className="export-button"
+                    type="button"
+                    disabled={!newOllamaModel.trim()}
+                    onClick={() => void addOllamaModel(newOllamaModel)}
+                  >
+                    <Plus size={14} /> Add model
+                  </button>
+                  <button
+                    className="export-button"
+                    type="button"
+                    onClick={() => void fetchOllamaModels()}
+                  >
+                    <RefreshCcw size={14} /> Fetch from Ollama
+                  </button>
+                  {ollamaStatus ? <span className="helper">{ollamaStatus}</span> : null}
+                </div>
+                {ollamaModelOptions.length > 0 ? (
+                  <div className="ollama-list">
+                    {ollamaModelOptions.map((option) => (
+                      <span className="ollama-chip" key={option.id}>
+                        {option.id.slice('ollama:'.length)}
+                        <button
+                          type="button"
+                          aria-label={`Remove ${option.label}`}
+                          onClick={() => void removeOllamaModel(option.id.slice('ollama:'.length))}
+                        >
+                          <X size={12} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
               </div>
 
               <div className="settings-section">

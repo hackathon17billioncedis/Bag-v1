@@ -60,6 +60,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
 /// Keep in sync with the window URL in tauri.conf.json.
 const WEB_PORT: u16 = 3002;
+const AGENT_PORT: u16 = 8100;
 
 fn port_open(port: u16) -> bool {
     TcpStream::connect_timeout(
@@ -164,6 +165,51 @@ fn log_line(msg: &str) {
     }
 }
 
+fn find_agent_script() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("agent").join("agent_service.py"));
+        }
+    }
+    if let Ok(dir) = std::env::var("BAGV1_APP_DIR") {
+        candidates.push(PathBuf::from(dir).join("agent").join("agent_service.py"));
+    }
+    candidates.push(PathBuf::from(r"C:\Users\Bag-5\Desktop\Bag-v1\agent\agent_service.py"));
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn spawn_agent_service() -> Option<Child> {
+    let script = find_agent_script()?;
+    let dir = script.parent()?.parent()?.to_path_buf();
+    let mut cmd = Command::new("python");
+    cmd.arg(&script)
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    match cmd.spawn() {
+        Ok(child) => {
+            log_line(&format!("spawned agent service pid {}", child.id()));
+            Some(child)
+        }
+        Err(e) => {
+            log_line(&format!("agent spawn error: {e}"));
+            None
+        }
+    }
+}
+
+fn start_agent_service() -> Option<Child> {
+    if port_open(AGENT_PORT) {
+        log_line(&format!("port {AGENT_PORT} already open"));
+        return None;
+    }
+    spawn_agent_service()
+}
+
 fn start_web_server() -> Option<Child> {
     if port_open(WEB_PORT) {
         log_line(&format!("port {WEB_PORT} already open"));
@@ -193,7 +239,9 @@ fn main() {
     // Start the local web service before the window opens so the loading
     // screen finishes quickly instead of waiting forever on port 3100.
     let web_child = Arc::new(Mutex::new(start_web_server()));
+    let agent_child = Arc::new(Mutex::new(start_agent_service()));
     let child_for_exit = Arc::clone(&web_child);
+    let agent_for_exit = Arc::clone(&agent_child);
 
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![restart_services, pick_workspace_folder])
@@ -201,13 +249,15 @@ fn main() {
         .expect("error while running Bag-v1 desktop application")
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
-                let child = match child_for_exit.lock() {
-                    Ok(mut guard) => guard.take(),
-                    Err(_) => None,
-                };
-                if let Some(mut child) = child {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                for slot in [&child_for_exit, &agent_for_exit] {
+                    let child = match slot.lock() {
+                        Ok(mut guard) => guard.take(),
+                        Err(_) => None,
+                    };
+                    if let Some(mut child) = child {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                 }
             }
         });

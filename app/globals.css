@@ -1290,6 +1290,37 @@ a {
   box-shadow: 0 0 0 3px rgba(61, 220, 151, 0.18);
 }
 
+.agent-mode-tabs {
+  display: inline-flex;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 2px;
+  gap: 2px;
+  flex: none;
+}
+
+.agent-mode-tabs button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 5px 11px;
+  border-radius: 7px;
+  letter-spacing: 0.02em;
+  transition: background 0.15s, color 0.15s;
+}
+
+.agent-mode-tabs button:hover {
+  color: var(--text);
+}
+
+.agent-mode-tabs button.on {
+  background: var(--accent);
+  color: #fff;
+}
+
 .agent-bar-label {
   font-size: 11px;
   font-weight: 700;
@@ -1297,6 +1328,41 @@ a {
   letter-spacing: 0.1em;
   color: var(--muted);
   flex: none;
+}
+
+.ollama-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 12px;
+}
+
+.ollama-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  padding: 4px 5px 4px 11px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.ollama-chip button {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+.ollama-chip button:hover {
+  background: var(--red-soft);
+  color: var(--red);
 }
 
 .agent-workspace {

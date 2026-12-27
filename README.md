@@ -5,7 +5,8 @@ A Next.js + TypeScript AI assistant (Chat + local Agent mode), deployable on Ver
 ## Modes
 
 - **💬 Chat** — cloud chat in the browser/desktop. Model picker (OpenRouter + NVIDIA NIM), streaming replies, voice (dictation + TTS), file attachments, web search, canvas editor with TXT/PDF/Word export, persistent history + auto-memory in Neon.
-- **🤖 Agent** — local build mode. The header toggle switches Chat ↔ Agent. In Agent mode, tasks run through the local agent service (`agent/agent_service.py`, `127.0.0.1:8100`) with your agentic model + BYOK key: it can list/read/write files and run commands inside the workspace folder you provide, with a live tool log. Desktop/localhost only.
+- **🤖 Agent** — local build mode. The header toggle switches Chat ↔ Agent. In Agent mode, tasks run through the local agent service (`agent/agent_service.py`, `127.0.0.1:8100`) with your agentic model + BYOK key: it can list/read/write files and run commands inside the workspace folder you provide, with a live tool log. Desktop/localhost only. The **Plan / Build** tabs next to the workspace picker switch between read-only investigation (`list_files`, `read_file`; proposes changes) and full edits/commands. **Browse…** opens the native folder picker. The desktop shell starts the agent service automatically if port 8100 is closed.
+- **🦙 Ollama** — Settings → Ollama lets you set the Ollama base URL (default `http://127.0.0.1:11434`), add models by name, or fetch installed models (`/api/tags`). Added models appear in the model picker under **Ollama** for Chat and Agent mode; no API key required. Install from https://ollama.com, then `ollama pull llama3.2`.
 
 ## Features
 

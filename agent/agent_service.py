@@ -33,6 +33,7 @@ PROVIDERS = {
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
     "openai": "https://api.openai.com/v1/chat/completions",
     "nvidia": "https://integrate.api.nvidia.com/v1/chat/completions",
+    "ollama": "http://127.0.0.1:11434/v1/chat/completions",
 }
 
 TOOLS = [
@@ -42,7 +43,9 @@ TOOLS = [
     {"type":"function","function":{"name":"run_command","description":"Run a shell command in the workspace","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},
 ]
 
-def exec_tool(name, args, workspace):
+def exec_tool(name, args, workspace, mode="build"):
+    if mode == "plan" and name in ("write_file", "run_command"):
+        return "plan mode: write_file and run_command are disabled; propose the change instead"
     try:
         if name == "list_files":
             target = os.path.join(workspace, args.get("path", "."))
@@ -64,12 +67,43 @@ def exec_tool(name, args, workspace):
         return f"tool error: {e}"
     return "unknown tool"
 
-def call_model(provider, key, model, messages):
-    body = json.dumps({"model": model, "messages": messages, "tools": TOOLS, "temperature": 0.2}).encode()
-    req = urllib.request.Request(PROVIDERS[provider], data=body, headers={
-        "Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+def call_model(provider, key, model, messages, base_url=None, tool_list=None):
+    body = json.dumps({"model": model, "messages": messages, "tools": tool_list if tool_list is not None else TOOLS, "temperature": 0.2}).encode()
+    if provider == "ollama":
+        url = (base_url or "http://127.0.0.1:11434").rstrip("/") + "/v1/chat/completions"
+        headers = {"Content-Type": "application/json"}
+    else:
+        url = PROVIDERS[provider]
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    req = urllib.request.Request(url, data=body, headers=headers)
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.load(r)
+
+PLAN_TOOLS = [t for t in TOOLS if t["function"]["name"] in ("list_files", "read_file")]
+
+def pick_folder(initial_dir=""):
+    # Run the WinForms picker in its own STA PowerShell process. tkinter needs the
+    # main thread and can render behind the Tauri window; a child dialog is topmost.
+    initial = (initial_dir or os.path.expanduser("~")).replace("'", "''")
+    script = (
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
+        "$d.Description = 'Choose the workspace folder for Agent mode';"
+        "$d.ShowNewFolderButton = $true;"
+        f"if (Test-Path -LiteralPath '{initial}') {{ $d.SelectedPath = '{initial}' }};"
+        "$f = New-Object System.Windows.Forms.Form;"
+        "$f.TopMost = $true; $f.ShowInTaskbar = $false; $f.Opacity = 0;"
+        "$f.StartPosition = 'Manual'; $f.Location = New-Object System.Drawing.Point(-2000,-2000);"
+        "$f.Show(); $f.Activate();"
+        "if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.SelectedPath) };"
+        "$f.Close()"
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    p = subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command", script],
+        capture_output=True, text=True, timeout=600, creationflags=creationflags,
+    )
+    return p.stdout.strip()
 
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
@@ -128,6 +162,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        if self.path == "/pick-folder":
+            try:
+                path = pick_folder(data.get("initialDir", ""))
+                return self._json({"path": path or ""})
+            except Exception as e:
+                return self._json({"error": str(e)}, 500)
         if self.path != "/agent/run":
             return self._json({"error": "not found"}, 404)
         provider = data.get("provider", "openrouter")
@@ -135,28 +175,41 @@ class Handler(BaseHTTPRequestHandler):
         model = data.get("model", "")
         workspace = data.get("workspace") or os.getcwd()
         prompt = data.get("prompt", "")
-        if provider not in PROVIDERS or not key or not model or not prompt:
-            return self._json({"error": "provider, apiKey, model, prompt required"}, 400)
+        mode = "plan" if data.get("mode") == "plan" else "build"
+        base_url = data.get("baseUrl") or os.environ.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434"
+        if provider not in PROVIDERS or not model or not prompt or (provider != "ollama" and not key):
+            return self._json({"error": "provider, model, prompt required (apiKey required except for ollama)"}, 400)
+        if mode == "plan":
+            system_prompt = (
+                f"You are Bag-v1 Agent in PLAN mode. Workspace: {workspace}. "
+                "Investigate with list_files and read_file only. Produce a concrete, ordered plan of the "
+                "changes you would make. Do NOT claim to have modified files or run commands; write_file "
+                "and run_command are disabled in plan mode."
+            )
+            tools = PLAN_TOOLS
+        else:
+            system_prompt = f"You are Bag-v1 Agent. Workspace: {workspace}. Build what the user asks using the tools. Finish with a short summary."
+            tools = TOOLS
         messages = [
-            {"role": "system", "content": f"You are Bag-v1 Agent. Workspace: {workspace}. Build what the user asks using the tools. Finish with a short summary."},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ]
         log = []
         try:
             for _ in range(MAX_ITERS):
-                resp = call_model(provider, key, model, messages)
+                resp = call_model(provider, key, model, messages, base_url=base_url, tool_list=tools)
                 msg = resp["choices"][0]["message"]
                 messages.append(msg)
                 calls = msg.get("tool_calls") or []
                 if not calls:
-                    return self._json({"status": "done", "reply": msg.get("content", ""), "log": log})
+                    return self._json({"status": "done", "reply": msg.get("content", ""), "log": log, "mode": mode})
                 for call in calls:
                     fn = call["function"]
                     args = json.loads(fn.get("arguments") or "{}")
                     log.append({"tool": fn["name"], "args": args})
-                    result = exec_tool(fn["name"], args, workspace)
+                    result = exec_tool(fn["name"], args, workspace, mode)
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-            return self._json({"status": "iter_limit", "log": log})
+            return self._json({"status": "iter_limit", "log": log, "mode": mode})
         except urllib.error.HTTPError as e:
             return self._json({"error": e.read().decode()[:500]}, 502)
         except Exception as e:
