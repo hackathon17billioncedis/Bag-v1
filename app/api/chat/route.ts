@@ -4,6 +4,15 @@ import { NVIDIA_BASE_URL, isNvidiaChatModel } from '@/lib/nvidia'
 import { appendConversationEntry, appendMemoryNote, getUserSettings, getUserMemory, getRelevantChatHistory } from '@/lib/persistence'
 import { extractMemory, memoryContext } from '@/lib/memory-context'
 import { getSessionUserFromRequest } from '@/lib/auth'
+import {
+  GUEST_MODEL,
+  clientIpFromRequest,
+  consumeGuestQuota,
+  consumeUserQuota,
+  freeModelsEnabled,
+  isFreeModel,
+  verifyFreeToken,
+} from '@/lib/free-access'
 
 type ChatMessage = {
   role: 'system' | 'user' | 'assistant'
@@ -94,7 +103,9 @@ export async function POST(request: Request) {
   const userId = sessionUser?.id?.trim() || body.userId?.trim() || 'anonymous'
   const userEmail = sessionUser?.email?.trim() || body.userEmail?.trim() || ''
   const chatId = body.chatId?.trim() || 'default'
-  const model = resolveModel(body.model, Boolean(sessionUser))
+  const resolvedModel = resolveModel(body.model, Boolean(sessionUser))
+  // Guests are limited to the single preview model, whatever the default is.
+  const model = sessionUser ? resolvedModel : GUEST_MODEL
   const webSearchEnabled = Boolean(sessionUser) && body.webSearchEnabled === true
   const attachmentsBlock = buildAttachmentBlock(body.attachments)
   const messages = sanitizeMessages(body.messages, body.message ?? '')
@@ -161,6 +172,52 @@ export async function POST(request: Request) {
       },
       { status: 500 },
     )
+  }
+
+  // Server-key (free) access: when the request would fall back to Bag-v2's own
+  // OpenRouter key, only free-allowlist models are served, signed-in users are
+  // quota-limited per day, and guests must present a temporary preview token.
+  // Users with their own BYOK key for the provider are never quota-limited.
+  const usingOwnKey = isNvidia
+    ? Boolean(userSettings.apiKeyNvidia?.trim())
+    : useOpenAI
+      ? Boolean(userSettings.apiKeyOpenAI?.trim())
+      : Boolean(userSettings.apiKeyOpenRouter?.trim())
+  const usingServerOpenRouterKey = !isOllama && !isNvidia && !useOpenAI && !usingOwnKey
+  if (usingServerOpenRouterKey) {
+    if (!freeModelsEnabled()) {
+      return NextResponse.json({ error: 'Free models are currently unavailable.' }, { status: 403 })
+    }
+    if (!isFreeModel(effectiveModel)) {
+      return NextResponse.json(
+        { error: 'This model needs your own API key (add one in Settings) or pick a free model.' },
+        { status: 403 },
+      )
+    }
+    if (sessionUser) {
+      if (!(await consumeUserQuota(sessionUser.id))) {
+        return NextResponse.json(
+          { error: 'Daily free-model quota reached. Add your own API key in Settings for unlimited use.' },
+          { status: 429 },
+        )
+      }
+    } else {
+      const authHeader = request.headers.get('authorization') ?? ''
+      const guestToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
+      const record = guestToken ? await verifyFreeToken(guestToken) : null
+      if (!record || record.scope !== 'guest') {
+        return NextResponse.json(
+          { error: 'Start a guest preview or sign in to chat.' },
+          { status: 401 },
+        )
+      }
+      if (!(await consumeGuestQuota(clientIpFromRequest(request)))) {
+        return NextResponse.json(
+          { error: 'Guest preview limit reached. Sign in to keep chatting.' },
+          { status: 429 },
+        )
+      }
+    }
   }
 
   const siteUrl = process.env.SITE_URL ?? process.env.APP_URL ?? 'http://localhost:3000'

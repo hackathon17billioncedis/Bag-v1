@@ -364,11 +364,14 @@ export function normalizeModelId(modelId: string) {
 
 // Curated for coding and native function calling on the indicated provider.
 // Endpoint availability still depends on the provider and account.
-const AGENT_MODEL_PROVIDERS: Record<string, 'openrouter' | 'nvidia'> = {
+const AGENT_MODEL_PROVIDERS: Record<string, 'openrouter' | 'nvidia' | 'bagfree'> = {
   'qwen/qwen3-235b-a22b-2507': 'openrouter',
   'mistralai/mistral-small-3.2-24b-instruct': 'openrouter',
   'nvidia/nemotron-3-super-120b-a12b': 'nvidia',
   'minimaxai/minimax-m2.7': 'nvidia',
+  // Bag-v2 free access: runs through the /api/free-chat proxy with the
+  // user's app token; the real OpenRouter key stays server-side.
+  'meta-llama/llama-3.1-8b-instruct': 'bagfree',
 }
 
 export function agentModelProvider(id: string) {

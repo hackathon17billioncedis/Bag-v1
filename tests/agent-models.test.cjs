@@ -19,7 +19,7 @@ test('Agent only offers curated tool-capable coding models', () => {
   assert.ok(agents.every(model => agentModelProvider(model.id)))
   assert.equal(agentModelProvider('openrouter/free'), undefined)
   assert.equal(agentModelProvider('ollama:unknown'), undefined)
-  assert.equal(agentModelProvider('meta-llama/llama-3.1-8b-instruct'), undefined)
+  assert.equal(agentModelProvider('meta-llama/llama-3.1-8b-instruct'), 'bagfree')
 })
 
 test('Agent routes curated models to the matching provider', () => {

@@ -25,11 +25,25 @@ type AdminOverview = {
   }>
 }
 
+type FreeToken = {
+  id: string
+  scope: 'user' | 'guest'
+  userId: string
+  email: string
+  prefix: string
+  expiresAt: string | null
+  createdAt: string
+  lastUsedAt: string | null
+  revokedAt: string | null
+  usageToday: number
+}
+
 export default function AdminPage() {
   const [sessionUser, setSessionUser] = useState<SessionUser | null>(null)
   const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [error, setError] = useState('')
   const [overview, setOverview] = useState<AdminOverview | null>(null)
+  const [freeTokens, setFreeTokens] = useState<FreeToken[]>([])
 
   useEffect(() => {
     void (async () => {
@@ -62,6 +76,12 @@ export default function AdminPage() {
       if ('stats' in payload) {
         setOverview(payload)
         setStatus('ready')
+      }
+
+      const tokenResponse = await fetch(apiUrl('/api/admin/free-tokens'))
+      if (tokenResponse.ok) {
+        const tokenPayload = (await tokenResponse.json()) as { tokens?: FreeToken[] }
+        setFreeTokens(tokenPayload.tokens ?? [])
       }
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Admin load failed.')
@@ -164,6 +184,67 @@ export default function AdminPage() {
 
             <div className="admin-content-grid">
               <ModelUsageChart modelCounts={overview.stats.modelCounts} />
+
+              <section className="panel admin-panel">
+                <div>
+                  <div className="section-title">Free-model tokens</div>
+                  <p className="section-subtitle">
+                    Bag-v2-issued tokens for free access (your OpenRouter key stays server-side).
+                    Revoked tokens stop working immediately.
+                  </p>
+                </div>
+                <div className="admin-table-wrap">
+                  <table className="admin-table">
+                    <thead>
+                      <tr>
+                        <th>Token</th>
+                        <th>Scope</th>
+                        <th>User</th>
+                        <th>Used today</th>
+                        <th>Last used</th>
+                        <th>Status</th>
+                        <th />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {freeTokens.length === 0 ? (
+                        <tr>
+                          <td colSpan={7}>No tokens issued yet.</td>
+                        </tr>
+                      ) : (
+                        freeTokens.map((token) => (
+                          <tr key={token.id}>
+                            <td><code>{token.prefix}…</code></td>
+                            <td>{token.scope}</td>
+                            <td>{token.email || token.userId || 'n/a'}</td>
+                            <td>{token.usageToday}</td>
+                            <td>{token.lastUsedAt ?? 'n/a'}</td>
+                            <td>{token.revokedAt ? 'Revoked' : 'Active'}</td>
+                            <td>
+                              {!token.revokedAt ? (
+                                <button
+                                  className="button button-ghost"
+                                  type="button"
+                                  onClick={async () => {
+                                    await fetch(apiUrl('/api/admin/free-tokens'), {
+                                      method: 'POST',
+                                      headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({ action: 'revoke', id: token.id }),
+                                    })
+                                    await loadOverview()
+                                  }}
+                                >
+                                  Revoke
+                                </button>
+                              ) : null}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
 
               <section className="panel admin-panel">
                 <div>

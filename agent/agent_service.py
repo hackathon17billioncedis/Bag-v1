@@ -237,6 +237,9 @@ PROVIDERS = {
     "openai": "https://api.openai.com/v1/chat/completions",
     "nvidia": "https://integrate.api.nvidia.com/v1/chat/completions",
     "ollama": "http://127.0.0.1:11434/v1/chat/completions",
+    # Bag-v2 free access: calls the web app's /api/free-chat proxy with the
+    # user's app token; the real OpenRouter key stays on the server.
+    "bagfree": "",
 }
 
 TOOLS = [
@@ -288,6 +291,10 @@ def call_model(provider, key, model, messages, base_url=None, tool_list=None):
     if provider == "ollama":
         url = (base_url or "http://127.0.0.1:11434").rstrip("/") + "/v1/chat/completions"
         headers = {"Content-Type": "application/json"}
+    elif provider == "bagfree":
+        proxy_base = (base_url or os.environ.get("BAGV2_PROXY_URL") or "http://127.0.0.1:3002").rstrip("/")
+        url = proxy_base + "/api/free-chat"
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     else:
         url = PROVIDERS[provider]
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}

@@ -170,6 +170,10 @@ function formatAssistantDisplayText(text: string) {
 
 export default function HomePage() {
   const [sessionUser, setSessionUser] = useState<SessionUser | null>(null)
+  const [isGuest, setIsGuest] = useState(false)
+  const [guestToken, setGuestToken] = useState('')
+  const [guestBusy, setGuestBusy] = useState(false)
+  const [freeTokenStatus, setFreeTokenStatus] = useState('')
   const [isSessionLoading, setIsSessionLoading] = useState(true)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
@@ -451,7 +455,56 @@ export default function HomePage() {
     if (sessionUser) window.localStorage.removeItem(`bag-v1:active-chat:${sessionUser.id}${mode === 'agent' ? ':agent' : ''}`)
   }
 
+  // Signed-in users get a Bag-v2 free-model token automatically; it is sent
+  // to the local agent service for the `bagfree` provider. The real
+  // OpenRouter key never reaches the client.
+  useEffect(() => {
+    if (!sessionUser || isGuest) return
+    const key = `bag-v2:app-token:${sessionUser.id}`
+    if (window.localStorage.getItem(key)) return
+    let cancelled = false
+    fetch(apiUrl('/api/auth/app-token'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((payload) => {
+        if (!cancelled && payload?.token) window.localStorage.setItem(key, payload.token)
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [sessionUser, isGuest])
+
+  const enterGuest = async () => {
+    setGuestBusy(true)
+    setError('')
+    try {
+      const response = await fetch(apiUrl('/api/auth/guest-token'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      const payload = await response.json().catch(() => ({})) as { token?: string; error?: string }
+      if (!response.ok || !payload.token) {
+        throw new Error(payload.error || 'Could not start guest preview.')
+      }
+      window.localStorage.setItem('bag-v2:guest-token', payload.token)
+      setGuestToken(payload.token)
+      setIsGuest(true)
+      setUserId('guest')
+      setSessionUser({ id: 'guest', email: 'guest@bag-v2.local', name: 'Guest', picture: null })
+      setMode('chat')
+      setModel(DEFAULT_MODEL)
+    } catch (guestError) {
+      setError(guestError instanceof Error ? guestError.message : 'Could not start guest preview.')
+    } finally {
+      setGuestBusy(false)
+    }
+  }
+
   const switchMode = (next: 'chat' | 'agent') => {
+    if (next === 'agent' && (!sessionUser || isGuest)) return
     if (next === mode || isSending) return
     if (sessionUser) {
       window.localStorage.setItem(`bag-v1:model:${sessionUser.id}:${mode}`, model)
@@ -662,6 +715,20 @@ export default function HomePage() {
         resolvedSessionUser = null
         if (!cancelled) {
           setSessionUser(null)
+        }
+      }
+
+      // Guest preview: restore a stored guest token as a synthetic user.
+      // Guests can chat with Llama 3.1 8B only; Agent stays locked.
+      if (!resolvedSessionUser) {
+        const storedGuestToken = window.localStorage.getItem('bag-v2:guest-token')
+        if (storedGuestToken) {
+          resolvedSessionUser = { id: 'guest', email: 'guest@bag-v2.local', name: 'Guest', picture: null }
+          if (!cancelled) {
+            setGuestToken(storedGuestToken)
+            setIsGuest(true)
+            setSessionUser(resolvedSessionUser)
+          }
         }
       }
 
@@ -1317,7 +1384,16 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         })
         const context = contextResponse.ok ? await contextResponse.json() : { saved: [], past: [] }
         const provider = agentModelProvider(model)!
-        const apiKey = provider === 'nvidia' ? settings.apiKeyNvidia ?? '' : settings.apiKeyOpenRouter ?? ''
+        const appToken = sessionUser ? window.localStorage.getItem(`bag-v2:app-token:${sessionUser.id}`) ?? '' : ''
+        const apiKey =
+          provider === 'nvidia'
+            ? settings.apiKeyNvidia ?? ''
+            : provider === 'bagfree'
+              ? appToken
+              : settings.apiKeyOpenRouter ?? ''
+        if (provider === 'bagfree' && !apiKey) {
+          throw new Error('No Bag-v2 free token found. Sign in again or regenerate it in Settings.')
+        }
         const agentModel = model
         const helperProvider = helperModel ? agentModelProvider(helperModel) : undefined
         if (swarmEnabled && agentMode === 'build') {
@@ -1341,7 +1417,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             provider,
             apiKey,
             model: agentModel,
-            baseUrl: settings.ollamaBaseUrl || 'http://127.0.0.1:11434',
+            baseUrl: provider === 'bagfree' ? window.location.origin : settings.ollamaBaseUrl || 'http://127.0.0.1:11434',
             mode: agentMode,
             prompt: messageText,
             workspace: workspace || undefined,
@@ -1352,7 +1428,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             runId,
             swarm: { enabled: swarmEnabled && Boolean(workspace.trim()), helper: helperModel && helperProvider ? {
               model: helperModel, provider: helperProvider,
-              apiKey: helperProvider === 'nvidia' ? settings.apiKeyNvidia ?? '' : settings.apiKeyOpenRouter ?? '',
+              apiKey: helperProvider === 'nvidia' ? settings.apiKeyNvidia ?? '' : helperProvider === 'bagfree' ? appToken : settings.apiKeyOpenRouter ?? '',
             } : undefined },
           }),
           signal: controller.signal,
@@ -1431,6 +1507,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...(isGuest && guestToken ? { Authorization: `Bearer ${guestToken}` } : {}),
         },
         body: JSON.stringify({
           model,
@@ -2001,6 +2078,16 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                 : 'Use the password you set for this account.'
               : `Passwordless email code · ${authMode === 'sign-up' ? 'New accounts are created on first sign-in.' : 'Your history syncs to this account.'}`}
           </p>
+          <button
+            type="button"
+            className="button button-ghost"
+            onClick={() => void enterGuest()}
+            disabled={guestBusy}
+            style={{ width: '100%', marginTop: 8 }}
+          >
+            {guestBusy ? 'Starting preview…' : 'Continue as guest — Llama 3.1 8B preview'}
+          </button>
+          <p className="auth-foot">Guests can chat with Llama 3.1 8B only. Agent mode unlocks after sign-in.</p>
         </section>
       </main>
     )
@@ -2115,6 +2202,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             title="Sign out"
             onClick={async () => {
               await fetch(apiUrl('/api/auth/logout'), { method: 'POST' })
+              window.localStorage.removeItem('bag-v2:guest-token')
               window.location.reload()
             }}
           >
@@ -2152,14 +2240,18 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
               role="tab"
               aria-selected={mode === 'agent'}
               className={mode === 'agent' ? 'on agent' : ''}
-              disabled={isSending}
+              disabled={isSending || !sessionUser || isGuest}
+              title={isGuest ? 'Sign in with an account to use Agent mode' : undefined}
               onClick={() => switchMode('agent')}
             >
-              <Bot size={14} /> Agent
+              <Bot size={14} /> Agent{isGuest ? ' 🔒' : ''}
             </button>
           </div>
 
           <div className="topbar-spacer" />
+          {isGuest ? (
+            <span className="helper">Guest preview · Llama 3.1 8B only · sign in for all models + Agent</span>
+          ) : null}
 
           <div className="model-picker">
             <button
@@ -3061,6 +3153,58 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                     Save password
                   </button>
                   {passwordStatus ? <span className="helper">{passwordStatus}</span> : null}
+                </div>
+              </div>
+
+              <div className="settings-section">
+                <div className="settings-section-title">Bag-v2 free access</div>
+                <p className="helper" style={{ marginBottom: 10 }}>
+                  Your personal Bag-v2 token lets the Agent use free models
+                  (including Llama 3.1 8B) without exposing any API key. It is
+                  created automatically when you sign in.
+                </p>
+                <div className="settings-row">
+                  <span className="settings-label">Token</span>
+                  <span className="helper">
+                    {typeof window !== 'undefined' && sessionUser && !isGuest
+                      ? (() => {
+                          const stored = window.localStorage.getItem(`bag-v2:app-token:${sessionUser.id}`)
+                          return stored ? `${stored.slice(0, 16)}…` : 'Not on this device yet — regenerate below.'
+                        })()
+                      : 'Sign in to manage your token.'}
+                  </span>
+                </div>
+                <div className="settings-actions">
+                  <button
+                    className="export-button"
+                    type="button"
+                    disabled={!sessionUser || isGuest}
+                    onClick={async () => {
+                      if (!sessionUser) return
+                      setFreeTokenStatus('')
+                      try {
+                        const response = await fetch(apiUrl('/api/auth/app-token'), {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ rotate: true }),
+                        })
+                        const payload = await response.json().catch(() => ({}))
+                        if (!response.ok) {
+                          setFreeTokenStatus(payload.error || 'Could not regenerate token.')
+                          return
+                        }
+                        if (payload.token) {
+                          window.localStorage.setItem(`bag-v2:app-token:${sessionUser.id}`, payload.token)
+                        }
+                        setFreeTokenStatus('New token active on this device. Older tokens were revoked.')
+                      } catch {
+                        setFreeTokenStatus('Could not regenerate token.')
+                      }
+                    }}
+                  >
+                    Regenerate token
+                  </button>
+                  {freeTokenStatus ? <span className="helper">{freeTokenStatus}</span> : null}
                 </div>
               </div>
 
