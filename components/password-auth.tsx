@@ -8,23 +8,39 @@ type Props = {
   onSuccess: (user: SessionUser) => Promise<void> | void
   className?: string
   fullWidth?: boolean
+  mode?: 'sign-in' | 'sign-up'
 }
 
-export function PasswordAuth({ onSuccess, className, fullWidth = false }: Props) {
+const MIN_PASSWORD_LENGTH = 8
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+export function PasswordAuth({ onSuccess, className, fullWidth = false, mode = 'sign-in' }: Props) {
+  const isSignUp = mode === 'sign-up'
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
 
   const submit = async () => {
     const nextEmail = email.trim()
-    if (!nextEmail) {
-      setError('Please enter your email address.')
+    if (!EMAIL_RE.test(nextEmail)) {
+      setError('Please enter a valid email address.')
       return
     }
     if (!password) {
       setError('Please enter your password.')
       return
+    }
+    if (isSignUp) {
+      if (password.length < MIN_PASSWORD_LENGTH) {
+        setError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`)
+        return
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.')
+        return
+      }
     }
 
     setLoading(true)
@@ -33,11 +49,15 @@ export function PasswordAuth({ onSuccess, className, fullWidth = false }: Props)
       const response = await fetch(apiUrl('/api/auth/password'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: nextEmail, password }),
+        body: JSON.stringify({
+          action: isSignUp ? 'sign-up' : 'sign-in',
+          email: nextEmail,
+          password,
+        }),
       })
       const result = (await response.json().catch(() => ({}))) as { error?: string; user?: SessionUser }
       if (!response.ok) {
-        throw new Error(result.error || 'Sign-in failed.')
+        throw new Error(result.error || (isSignUp ? 'Sign-up failed.' : 'Sign-in failed.'))
       }
       if (result.user) {
         await onSuccess(result.user)
@@ -54,11 +74,18 @@ export function PasswordAuth({ onSuccess, className, fullWidth = false }: Props)
     void submit()
   }
 
+  const busyLabel = isSignUp ? 'Creating account...' : 'Signing in...'
+  const submitLabel = isSignUp ? 'Create account' : 'Sign in'
+
   return (
     <div className={className}>
       <form className="email-input-section" onSubmit={handleSubmit}>
-        <h3>Sign in with password</h3>
-        <p className="meta-row">Use the password set for your account.</p>
+        <h3>{isSignUp ? 'Sign up with password' : 'Sign in with password'}</h3>
+        <p className="meta-row">
+          {isSignUp
+            ? 'Create your account with an email and password.'
+            : 'Use the password set for your account.'}
+        </p>
         <div className="input-stack">
           <input
             type="email"
@@ -73,18 +100,29 @@ export function PasswordAuth({ onSuccess, className, fullWidth = false }: Props)
             type="password"
             value={password}
             onChange={(event) => setPassword(event.target.value)}
-            placeholder="Password"
+            placeholder={isSignUp ? `Password (min ${MIN_PASSWORD_LENGTH} characters)` : 'Password'}
             className="control"
-            autoComplete="current-password"
+            autoComplete={isSignUp ? 'new-password' : 'current-password'}
             disabled={loading}
           />
+          {isSignUp ? (
+            <input
+              type="password"
+              value={confirmPassword}
+              onChange={(event) => setConfirmPassword(event.target.value)}
+              placeholder="Confirm password"
+              className="control"
+              autoComplete="new-password"
+              disabled={loading}
+            />
+          ) : null}
           <button
             className="button button-primary"
             type="submit"
-            disabled={loading || !email || !password}
+            disabled={loading || !email || !password || (isSignUp && !confirmPassword)}
             style={fullWidth ? { width: '100%' } : undefined}
           >
-            {loading ? 'Signing in...' : 'Sign in'}
+            {loading ? busyLabel : submitLabel}
           </button>
         </div>
       </form>

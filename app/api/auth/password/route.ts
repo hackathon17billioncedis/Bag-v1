@@ -1,20 +1,31 @@
 import { NextResponse } from 'next/server'
 import {
   AUTH_COOKIE_NAME,
+  checkPasswordRateLimit,
   createSessionToken,
   deriveUserId,
   getSessionUserFromRequest,
+  hasUserPassword,
   setUserPassword,
   verifyUserPassword,
 } from '@/lib/auth'
 
 type PasswordRequest = {
-  action?: 'sign-in' | 'set'
+  action?: 'sign-in' | 'sign-up' | 'set'
   email?: string
   password?: string
 }
 
 const MIN_PASSWORD_LENGTH = 8
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+function clientIp(request: Request): string | null {
+  const forwarded = request.headers.get('x-forwarded-for')
+  if (forwarded) {
+    return forwarded.split(',')[0]?.trim() || null
+  }
+  return request.headers.get('x-real-ip')
+}
 
 function setSessionCookie(response: NextResponse, token: string) {
   response.cookies.set(AUTH_COOKIE_NAME, token, {
@@ -70,19 +81,58 @@ export async function POST(request: Request) {
   if (!email || !password) {
     return NextResponse.json({ error: 'Email and password are required.' }, { status: 400 })
   }
+  if (!EMAIL_RE.test(email)) {
+    return NextResponse.json({ error: 'Please enter a valid email address.' }, { status: 400 })
+  }
+
+  const user = {
+    id: deriveUserId(email),
+    email,
+    name: email.split('@')[0] || email,
+    picture: null,
+  }
 
   try {
+    if (action === 'sign-up') {
+      if (password.length < MIN_PASSWORD_LENGTH) {
+        return NextResponse.json(
+          { error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` },
+          { status: 400 },
+        )
+      }
+      const allowed = await checkPasswordRateLimit(email, clientIp(request), 'pw-signup')
+      if (!allowed) {
+        return NextResponse.json(
+          { error: 'Too many sign-up attempts. Try again later or use an email code.' },
+          { status: 429 },
+        )
+      }
+      if (await hasUserPassword(email)) {
+        return NextResponse.json(
+          { error: 'An account with this email already has a password. Sign in instead.' },
+          { status: 409 },
+        )
+      }
+      await setUserPassword(email, password)
+      const token = await createSessionToken(user)
+      const response = NextResponse.json({ user, created: true })
+      setSessionCookie(response, token)
+      return response
+    }
+
+    const allowed = await checkPasswordRateLimit(email, clientIp(request), 'pw-login')
+    if (!allowed) {
+      return NextResponse.json(
+        { error: 'Too many sign-in attempts. Try again later or use an email code.' },
+        { status: 429 },
+      )
+    }
+
     const valid = await verifyUserPassword(email, password)
     if (!valid) {
       return NextResponse.json({ error: 'Invalid email or password.' }, { status: 401 })
     }
 
-    const user = {
-      id: deriveUserId(email),
-      email,
-      name: email.split('@')[0] || email,
-      picture: null,
-    }
     const token = await createSessionToken(user)
     const response = NextResponse.json({ user })
     setSessionCookie(response, token)

@@ -1986,6 +1986,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             <PasswordAuth
               className="auth-form"
               fullWidth
+              mode={authMode}
               onSuccess={async (signedInUser) => {
                 setSessionUser(signedInUser)
                 setUserId(signedInUser.id)
@@ -1994,7 +1995,11 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             />
           )}
           <p className="auth-foot">
-            Passwordless email code · {authMode === 'sign-up' ? 'New accounts are created on first sign-in.' : 'Your history syncs to this account.'}
+            {authMethod === 'password'
+              ? authMode === 'sign-up'
+                ? 'Create your account with email + password.'
+                : 'Use the password you set for this account.'
+              : `Passwordless email code · ${authMode === 'sign-up' ? 'New accounts are created on first sign-in.' : 'Your history syncs to this account.'}`}
           </p>
         </section>
       </main>

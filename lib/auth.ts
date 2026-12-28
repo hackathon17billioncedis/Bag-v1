@@ -148,6 +148,66 @@ export async function verifyUserPassword(email: string, password: string): Promi
   return verifyPasswordHash(password, stored)
 }
 
+export async function hasUserPassword(email: string): Promise<boolean> {
+  const sql = await getSql()
+  if (!sql) {
+    throw new Error('Database is not configured.')
+  }
+  await ensurePasswordTable()
+  const normalized = email.trim().toLowerCase()
+  const rows = await sql<{ email: string }[]>`
+    SELECT email FROM bag_user_password WHERE email = ${normalized}
+  `
+  return rows.length > 0
+}
+
+/**
+ * Per-email/IP attempt limiter for password endpoints, sharing the OTP
+ * rate table. Increments on every call; returns false once the hourly
+ * cap is exceeded. Fails open when no database is configured.
+ */
+export async function checkPasswordRateLimit(
+  email: string,
+  ip: string | null,
+  prefix = 'pw-login',
+): Promise<boolean> {
+  await ensureAuthTables()
+  const sql = await getSql()
+  if (!sql) {
+    return true
+  }
+  const key = `${prefix}:${email.trim().toLowerCase()}:${ip ?? 'anon'}`
+  const max = prefix === 'pw-signup' ? 5 : 10
+  const windowMs = 60 * 60000
+  const now = new Date()
+  const windowStart = new Date(now.getTime() - windowMs)
+
+  await sql`
+    DELETE FROM bag_otp_rate WHERE window_start < ${windowStart.toISOString()}
+  `
+  const rows = await sql<{ count: string; window_start: Date }[]>`
+    SELECT count, window_start FROM bag_otp_rate WHERE key = ${key}
+  `
+  const record = rows[0]
+  const inWindow = record && record.window_start >= windowStart
+  if (inWindow && Number(record.count ?? 0) >= max) {
+    return false
+  }
+  if (!inWindow) {
+    await sql`
+      INSERT INTO bag_otp_rate (key, count, window_start, updated_at)
+      VALUES (${key}, 1, ${now.toISOString()}, ${now.toISOString()})
+      ON CONFLICT (key)
+      DO UPDATE SET count = 1, window_start = ${now.toISOString()}, updated_at = ${now.toISOString()}
+    `
+  } else {
+    await sql`
+      UPDATE bag_otp_rate SET count = count + 1, updated_at = ${now.toISOString()} WHERE key = ${key}
+    `
+  }
+  return true
+}
+
 export function generateOTP(): string {
   return crypto.randomInt(100000, 999999).toString()
 }
