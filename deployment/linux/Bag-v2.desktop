@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bag-v2
+GenericName=AI Assistant
+Comment=Bag-v2 - Chat + local Agent mode
+Exec=/home/CHANGE_ME/.local/share/Bag-v2/run-linux.sh
+Icon=bag-v2
+Terminal=false
+Categories=Network;Chat;Utility;
+StartupNotify=true
