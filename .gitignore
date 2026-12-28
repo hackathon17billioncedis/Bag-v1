@@ -54,3 +54,6 @@ agent/__pycache__/
 desktop/tauri/target/
 desktop/tauri/gen/
 *.pyc
+
+# local SQLite memory store
+data/

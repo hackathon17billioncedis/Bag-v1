@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Bag-v2 for Linux — installer
-# Downloads the Bag-v2 v2.0.0 release source, builds the web app, and
+# Downloads the Bag-v2 v2.0.1 release source, builds the web app, and
 # installs a desktop launcher. Requires: node >= 18, npm, python3, curl, tar.
 set -euo pipefail
 
-VERSION="2.0.0"
+VERSION="2.0.1"
 REPO="hackathon17billioncedis/Bag-v1"
 APP_DIR="${BAGV2_HOME:-$HOME/.local/share/Bag-v2}"
 SRC_URL="https://github.com/${REPO}/archive/refs/tags/v${VERSION}.tar.gz"

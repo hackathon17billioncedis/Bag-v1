@@ -27,12 +27,24 @@ export async function POST(request: Request) {
     prompt: run.prompt.slice(0, 20000), reply: run.reply.slice(0, 100000),
     status: typeof run.status === 'string' ? run.status.slice(0, 80) : 'done',
     workspace: typeof run.workspace === 'string' ? run.workspace.slice(0, 1024) : '',
+    ...(run.usage && typeof run.usage === 'object' ? {
+      usage: {
+        promptTokens: Number(run.usage.promptTokens) || 0,
+        completionTokens: Number(run.usage.completionTokens) || 0,
+        totalTokens: Number(run.usage.totalTokens) || 0,
+        calls: Number(run.usage.calls) || 0,
+        totalPromptTokens: Number(run.usage.totalPromptTokens) || 0,
+      },
+    } : {}),
     log: Array.isArray(run.log) ? run.log.slice(0, 100).filter((entry) => entry && typeof entry.tool === 'string').map((entry) => ({
       tool: entry.tool.slice(0, 80),
       args: {
         ...(typeof entry.args?.path === 'string' ? { path: entry.args.path.slice(0, 500) } : {}),
         ...(typeof entry.args?.task === 'string' ? { task: entry.args.task.slice(0, 1000) } : {}),
         ...(typeof entry.args?.count === 'number' ? { count: entry.args.count } : {}),
+        ...(typeof entry.args?.messages === 'number' ? { messages: entry.args.messages } : {}),
+        ...(typeof entry.args?.before === 'number' ? { before: entry.args.before } : {}),
+        ...(typeof entry.args?.after === 'number' ? { after: entry.args.after } : {}),
         ...(Array.isArray(entry.args?.files) ? { files: entry.args.files.filter((f): f is string => typeof f === 'string').slice(0, 30).map(f => f.slice(0, 500)) } : {}),
       },
     })) : [],

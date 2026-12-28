@@ -2697,3 +2697,172 @@ button:focus-visible, a:focus-visible, select:focus-visible {
 .agent-extensions label { display: flex; align-items: center; gap: 8px; margin: 8px 0; overflow-wrap: anywhere; }
 .agent-extensions p { margin: 7px 0; opacity: .8; }
 .agent-extensions textarea { width: 100%; resize: vertical; color: inherit; background: transparent; border: 1px solid var(--border, #777); border-radius: 8px; padding: 8px; font-family: monospace; }
+
+/* Free-tier usage indicator (topbar pill + settings meter) */
+.free-usage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.free-usage-pill:hover {
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+.free-usage-pill.off {
+  opacity: 0.75;
+}
+
+.free-usage-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  flex: none;
+}
+
+.free-usage-dot.empty {
+  background: var(--red);
+  box-shadow: 0 0 0 3px var(--red-soft);
+}
+
+.free-usage-card {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  margin: 4px 0 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.free-usage-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.free-usage-card .helper {
+  margin: 0;
+}
+
+.free-usage-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+
+.free-usage-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), var(--green));
+  transition: width 0.25s ease;
+}
+
+.free-usage-bar > span.full {
+  background: var(--red);
+}
+
+@media (max-width: 640px) {
+  .free-usage-pill {
+    display: none;
+  }
+}
+
+/* Context window usage meter + compaction notice */
+.context-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 0 4px 8px;
+}
+
+.context-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: default;
+}
+
+.context-meter-label {
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  font-size: 10px;
+  color: var(--faint);
+}
+
+.context-meter-bar {
+  width: 92px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.context-meter-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.25s ease, background 0.25s ease;
+}
+
+.context-meter.warn .context-meter-bar > span {
+  background: #e7b416;
+}
+
+.context-meter.danger .context-meter-bar > span {
+  background: var(--red);
+}
+
+.context-meter.warn .context-meter-value {
+  color: #e7b416;
+}
+
+.context-meter.danger .context-meter-value {
+  color: var(--red);
+}
+
+.context-meter-value {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.context-badge {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+}
+
+.context-notice {
+  font-size: 11.5px;
+  color: var(--accent);
+}

@@ -3,6 +3,15 @@ import { DEFAULT_MODEL, MODEL_OPTIONS, SYSTEM_PROMPT, normalizeModelId } from '@
 import { NVIDIA_BASE_URL, isNvidiaChatModel } from '@/lib/nvidia'
 import { appendConversationEntry, appendMemoryNote, getUserSettings, getUserMemory, getRelevantChatHistory } from '@/lib/persistence'
 import { extractMemory, memoryContext } from '@/lib/memory-context'
+import {
+  computeContextUsage,
+  contextWindowForModel,
+  encodeCompaction,
+  estimateTokens,
+  extractiveSummary,
+  needsCompaction,
+  splitForCompaction,
+} from '@/lib/context-usage'
 import { getSessionUserFromRequest } from '@/lib/auth'
 import {
   GUEST_MODEL,
@@ -22,6 +31,7 @@ type ChatMessage = {
 type ChatRequest = {
   message?: string
   messages?: ChatMessage[]
+  compactedSummary?: string
   model?: string
   webSearchEnabled?: boolean
   userId?: string
@@ -223,26 +233,6 @@ export async function POST(request: Request) {
   const siteUrl = process.env.SITE_URL ?? process.env.APP_URL ?? 'http://localhost:3000'
   const appName = process.env.APP_NAME ?? 'Bag-v2'
 
-  const payload = {
-    model: isOllama ? ollamaModel : effectiveModel,
-    messages: [
-      {
-        role: 'system',
-        content: (webSearchEnabled && !isNvidia
-          ? `${SYSTEM_PROMPT}\nYou are always Bag-v2, even if the underlying model changes.\nUse web search when the user asks for current, recent, local, or fact-sensitive information. Keep the answer grounded, concise, and cite useful sources naturally.`
-          : `${SYSTEM_PROMPT}\nYou are always Bag-v2, even if the underlying model changes.`) + memoryInstruction,
-      },
-      ...contextualMessages,
-    ],
-    temperature: 0.7,
-    max_tokens: 1200,
-    ...(webSearchEnabled && !isNvidia && !useOpenAI && !isOllama
-      ? {
-          tools: [{ type: 'openrouter:web_search' }],
-        }
-      : {}),
-  }
-
   const apiUrl = isOllama
     ? `${ollamaBaseUrl}/v1/chat/completions`
     : isNvidia
@@ -259,6 +249,108 @@ export async function POST(request: Request) {
   if (!isNvidia && !useOpenAI && !isOllama) {
     headers['HTTP-Referer'] = siteUrl
     headers['X-Title'] = appName
+  }
+
+  const baseSystemPrompt =
+    (webSearchEnabled && !isNvidia
+      ? `${SYSTEM_PROMPT}\nYou are always Bag-v2, even if the underlying model changes.\nUse web search when the user asks for current, recent, local, or fact-sensitive information. Keep the answer grounded, concise, and cite useful sources naturally.`
+      : `${SYSTEM_PROMPT}\nYou are always Bag-v2, even if the underlying model changes.`) + memoryInstruction
+
+  let priorSummary = typeof body.compactedSummary === 'string' ? body.compactedSummary.trim().slice(0, 12000) : ''
+  const summaryBlock = (summary: string) =>
+    summary
+      ? `\n\nSummary of earlier conversation (older messages were compacted to fit the context window):\n${summary}`
+      : ''
+  let systemPrompt = baseSystemPrompt + summaryBlock(priorSummary)
+  let outboundMessages: ChatMessage[] = contextualMessages
+  let compactionHeader: string | null = null
+
+  // Auto-compaction (Claude Code / Codex style): when the prompt would fill
+  // most of the model's context window, summarize older turns into a compact
+  // summary and keep only the recent tail verbatim.
+  const contextWindow = contextWindowForModel(effectiveModel)
+  const usageBefore = computeContextUsage({
+    modelId: effectiveModel,
+    systemPrompt,
+    messages: outboundMessages,
+  })
+  if (needsCompaction(usageBefore) && outboundMessages.length > 4) {
+    const split = splitForCompaction(outboundMessages, contextWindow, estimateTokens(systemPrompt))
+    if (split.older.length > 0) {
+      const transcript = split.older
+        .map((message) => `${message.role === 'assistant' ? 'Assistant' : message.role === 'system' ? 'System' : 'User'}: ${message.content}`)
+        .join('\n\n')
+        .slice(-200000)
+      const summaryPrompt = [
+        priorSummary ? `Existing summary of even earlier conversation:\n${priorSummary}` : '',
+        `Conversation to compact:\n${transcript}`,
+        "Write an updated compact summary of the whole conversation so far. Preserve the user's goals and preferences, key facts and decisions, important code and file names, errors and their fixes, and open questions or next steps. Be concise, factual, and use plain text.",
+      ].filter(Boolean).join('\n\n')
+
+      let summary = ''
+      try {
+        const summaryResponse = await fetch(apiUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: isOllama ? ollamaModel : effectiveModel,
+            messages: [
+              { role: 'system', content: 'You compact conversation history for an AI assistant. Reply with only the compact summary.' },
+              { role: 'user', content: summaryPrompt },
+            ],
+            temperature: 0.2,
+            max_tokens: 800,
+            stream: false,
+          }),
+          signal: AbortSignal.timeout(30000),
+        })
+        if (summaryResponse.ok) {
+          const summaryJson = (await summaryResponse.json()) as { choices?: Array<{ message?: { content?: string } }> }
+          summary = (summaryJson.choices?.[0]?.message?.content ?? '').trim()
+        }
+      } catch {
+        // Fall back to a deterministic extractive summary.
+      }
+      if (!summary) {
+        summary = extractiveSummary([
+          ...(priorSummary ? [{ role: 'assistant', content: priorSummary }] : []),
+          ...split.older,
+        ])
+      }
+      summary = summary.slice(0, 12000)
+      priorSummary = summary
+      systemPrompt = baseSystemPrompt + summaryBlock(summary)
+      outboundMessages = split.recent
+      const usageAfter = computeContextUsage({
+        modelId: effectiveModel,
+        systemPrompt,
+        messages: outboundMessages,
+      })
+      compactionHeader = encodeCompaction({
+        summary,
+        compactedCount: split.older.length,
+        before: usageBefore.used,
+        after: usageAfter.used,
+      })
+    }
+  }
+
+  const payload = {
+    model: isOllama ? ollamaModel : effectiveModel,
+    messages: [
+      {
+        role: 'system',
+        content: systemPrompt,
+      },
+      ...outboundMessages,
+    ],
+    temperature: 0.7,
+    max_tokens: 1200,
+    ...(webSearchEnabled && !isNvidia && !useOpenAI && !isOllama
+      ? {
+          tools: [{ type: 'openrouter:web_search' }],
+        }
+      : {}),
   }
 
   const response = await fetch(apiUrl, {
@@ -404,6 +496,7 @@ export async function POST(request: Request) {
       'Content-Type': 'text/plain; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
+      ...(compactionHeader ? { 'X-Bag-Compaction': compactionHeader } : {}),
     },
   })
 }

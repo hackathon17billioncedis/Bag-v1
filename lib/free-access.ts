@@ -304,3 +304,75 @@ export function clientIpFromRequest(request: Request): string | null {
   if (forwarded) return forwarded.split(',')[0]?.trim() || null
   return request.headers.get('x-real-ip')
 }
+
+/* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   Usage visibility — lets each user see their own free-tier consumption.
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
+
+export type FreeUsageSummary = {
+  scope: 'user' | 'guest'
+  enabled: boolean
+  period: 'day' | 'hour'
+  limit: number
+  used: number
+  remaining: number
+  resetsAt: string
+  models: string[]
+  storageAvailable: boolean
+}
+
+function nextUtcBoundary(hourly: boolean): string {
+  const now = new Date()
+  const next = hourly
+    ? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours() + 1))
+    : new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1))
+  return next.toISOString()
+}
+
+async function readUsageBucket(bucket: string): Promise<number | null> {
+  if (!(await ensureFreeTables())) return null
+  const sql = getSql()
+  if (!sql) return null
+  try {
+    const rows = await sql<{ count: number }[]>`
+      SELECT count FROM bag_free_usage WHERE bucket = ${bucket}
+    `
+    return Number(rows[0]?.count ?? 0)
+  } catch {
+    return null
+  }
+}
+
+/** Free-tier usage for a signed-in user (daily bucket shared by chat + agent). */
+export async function getUserFreeUsage(userId: string): Promise<FreeUsageSummary> {
+  const limit = userDailyLimit()
+  const used = await readUsageBucket(`u:${userId}:${dayBucket()}`)
+  return {
+    scope: 'user',
+    enabled: freeModelsEnabled(),
+    period: 'day',
+    limit,
+    used: used ?? 0,
+    remaining: Math.max(0, limit - (used ?? 0)),
+    resetsAt: nextUtcBoundary(false),
+    models: freeUserModels(),
+    storageAvailable: used !== null,
+  }
+}
+
+/** Free-tier usage for a guest preview (hourly bucket per IP). */
+export async function getGuestFreeUsage(ip: string | null): Promise<FreeUsageSummary> {
+  const limit = guestHourlyLimit()
+  const used = await readUsageBucket(`g:${ip ?? 'anon'}:${hourBucket()}`)
+  return {
+    scope: 'guest',
+    enabled: freeModelsEnabled() && guestEnabled(),
+    period: 'hour',
+    limit,
+    used: used ?? 0,
+    remaining: Math.max(0, limit - (used ?? 0)),
+    resetsAt: nextUtcBoundary(true),
+    models: [GUEST_MODEL],
+    storageAvailable: used !== null,
+  }
+}

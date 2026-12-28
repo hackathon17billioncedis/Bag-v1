@@ -6,7 +6,7 @@ the user's OWN provider key (OpenRouter / OpenAI / NVIDIA) inside the
 chosen workspace. No per-action approval prompts.
 Tools: list_files, read_file, write_file, run_command.
 """
-import json, os, subprocess, urllib.request, urllib.error
+import json, os, re, subprocess, urllib.request, urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -33,6 +33,185 @@ def build_messages(system_prompt, prompt, history=None, context=None):
 
 
 import pathlib, queue, threading
+
+# ── Workspace isolation & command policy ────────────────────────────────────
+# Agent Build runs tools without asking approval for every action, so:
+#   * every file tool is confined to the chosen workspace (no absolute paths,
+#     no ".." traversal, no symlinks that resolve outside);
+#   * run_command is screened for destructive / privileged / remote-code /
+#     credential-theft commands and for references to paths outside the
+#     workspace;
+#   * child processes get a scrubbed environment with no API keys or secrets.
+# This is defence in depth, not a full OS sandbox: keep workspaces scoped to
+# project folders you are comfortable letting the agent edit and run in.
+
+class WorkspaceViolation(ValueError):
+    """Raised when a tool tries to touch something outside the workspace."""
+
+
+def workspace_root(workspace):
+    if not workspace or not str(workspace).strip():
+        raise WorkspaceViolation("Choose a workspace folder first.")
+    root = pathlib.Path(str(workspace)).expanduser().resolve()
+    if not root.is_dir():
+        raise WorkspaceViolation("Choose an existing workspace first.")
+    return root
+
+
+def resolve_workspace_path(workspace, relative_path, allow_root=True):
+    """Resolve a workspace-relative path, rejecting absolute paths, traversal
+    and symlinks that point outside the workspace."""
+    root = workspace_root(workspace)
+    raw = str(relative_path if relative_path is not None else ".")
+    if "\x00" in raw:
+        raise WorkspaceViolation("Invalid path.")
+    if raw.startswith(("~", "/", "\\")) or re.match(r"^[A-Za-z]:", raw):
+        raise WorkspaceViolation("Use a path relative to the workspace, not an absolute path.")
+    target = (root / raw).resolve()
+    if not target.is_relative_to(root):
+        raise WorkspaceViolation("Path is outside the workspace.")
+    if not allow_root and target == root:
+        raise WorkspaceViolation("A file path inside the workspace is required.")
+    return root, target
+
+
+MAX_COMMAND_LENGTH = 4000
+
+# (regex, reason) — matched case-insensitively against the whole command.
+BLOCKED_COMMAND_PATTERNS = [
+    (r"\b(sudo|doas|pkexec|runas|psexec)\b", "privilege escalation is not allowed"),
+    (r"-verb\s+runas\b", "privilege escalation is not allowed"),
+    (r"\b(shutdown|reboot|halt|poweroff|logoff|restart-computer|stop-computer)\b", "system power commands are not allowed"),
+    (r"\b(format|diskpart|mkfs(\.[a-z0-9]+)?|fdisk|parted|bcdedit|vssadmin)\b", "disk or boot configuration commands are not allowed"),
+    (r"\breg(\.exe)?\s+(add|delete|import|load|unload|copy|restore|save)\b", "registry changes are not allowed"),
+    (r"\bregedit\b", "registry changes are not allowed"),
+    (r"\bsc(\.exe)?\s+(create|delete|config|failure|stop|pause|start)\b", "Windows service changes are not allowed"),
+    (r"\bnet(\.exe)?\s+(user|localgroup|group|share|stop|start|pause|continue)\b", "Windows account or service changes are not allowed"),
+    (r"\bnetsh\b", "network configuration is not allowed"),
+    (r"\b(wmic|schtasks|crontab|takeown|icacls|attrib)\b", "system administration commands are not allowed"),
+    (r"\b(taskkill|killall|pkill)\b", "terminating processes is not allowed"),
+    (r"(?:^|[;&|]\s*)kill\s+", "terminating processes is not allowed"),
+    (r"\b(invoke-expression|iex)\b", "evaluating downloaded or encoded code is not allowed"),
+    (r"\b(downloadstring|downloadfile|frombase64string)\b", "downloading or decoding code is not allowed"),
+    (r"\s-(?:enc|encodedcommand)\b", "encoded PowerShell commands are not allowed"),
+    (r"\b(curl|wget|irm|iwr|invoke-webrequest|invoke-restmethod)\b[^\n|]*\|\s*(sh|bash|zsh|dash|ksh|python[0-9.]*|node|powershell|pwsh|cmd|iex)\b", "piping downloads into a shell is not allowed"),
+    (r"/dev/tcp/", "reverse shells are not allowed"),
+    (r"\bnc(at)?\b[^\n]*\s-(e|c)\b", "reverse shells are not allowed"),
+    (r"\bmkfifo\b[^\n]*\bnc\b|\bsocat\b", "network relay tools are not allowed"),
+    (r":\(\)\s*\{", "fork bombs are not allowed"),
+    (r"\b(mimikatz|procdump|lsass)\b", "credential dumping tools are not allowed"),
+    (r"(^|[\\/\s\"'])(\.ssh|\.aws|\.gnupg|\.azure|\.kube)([\\/]|$)", "accessing credential stores is not allowed"),
+    (r"\bid_rsa\b|\bid_ed25519\b|\bwallet\.dat\b|\.git-credentials\b|\bnetrc\b", "accessing credential files is not allowed"),
+    (r"appdata[\\/]+roaming[\\/]+microsoft[\\/]+credentials", "accessing credential stores is not allowed"),
+    (r"/etc/shadow\b", "accessing system secrets is not allowed"),
+    (r"\$env:[a-z_]+", "reading environment variables is not allowed"),
+    (r"\$\{?(home|userprofile|appdata|localappdata|homedrive|homeshare|systemroot|windir|temp|tmp|path)\b", "referencing host folders via environment variables is not allowed"),
+    (r"%[a-z_]*(userprofile|appdata|localappdata|homedrive|homepath|systemroot|windir|temp|tmp|path)[a-z_]*%", "referencing host folders via environment variables is not allowed"),
+]
+
+DELETE_COMMANDS = {"rm", "del", "erase", "rd", "rmdir", "remove-item", "ri"}
+SAFE_DEVICE_PATHS = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/zero"}
+SENSITIVE_ENV_RE = re.compile(
+    r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|DATABASE_URL|SMTP_|RESEND_|OPENROUTER|OPENAI|NVIDIA|ELEVENLABS|GROQ|NEON|KV_|AUTH)",
+    re.IGNORECASE,
+)
+
+
+def sandbox_env():
+    """Environment for agent-spawned processes: no API keys, DB URLs or secrets."""
+    env = {k: v for k, v in os.environ.items() if not SENSITIVE_ENV_RE.search(k)}
+    env["BAGV2_AGENT_SANDBOX"] = "1"
+    return env
+
+
+def _strip_shell_noise(token):
+    t = token.strip().strip("\"'`")
+    t = re.sub(r"^\d*(?:>>?|<<?|&>)", "", t)
+    return t.strip("(){},")
+
+
+def _command_basename(token):
+    base = _strip_shell_noise(token).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base[:-4] if base.endswith(".exe") else base
+
+
+def _token_references_outside(token, root):
+    t = _strip_shell_noise(token)
+    if not t or "://" in t:
+        return False
+    if t.startswith("-"):
+        if "=" not in t:
+            return False
+        t = t.split("=", 1)[1].strip("\"'")
+        if not t or "://" in t:
+            return False
+    if re.fullmatch(r"/[A-Za-z?]", t):
+        return False  # cmd switches such as /s, /q, /c
+    if t in SAFE_DEVICE_PATHS:
+        return False
+    if t.startswith("~"):
+        return True
+    is_windows_abs = bool(re.match(r"^[A-Za-z]:", t)) or t.startswith("\\\\")
+    if is_windows_abs and os.name != "nt":
+        return True
+    is_abs = is_windows_abs or t.startswith(("/", "\\"))
+    has_sep = "/" in t or "\\" in t
+    if not is_abs and ".." not in t and not has_sep:
+        return False
+    candidate = t.rstrip(",;:)]}")
+    if not candidate:
+        return False
+    if ".." in candidate and not has_sep:
+        return True
+    try:
+        p = pathlib.Path(candidate)
+        resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
+    except Exception:
+        return True
+    return not resolved.is_relative_to(root)
+
+
+def command_policy_violation(command, workspace):
+    """Return a human-readable reason when a shell command must not run."""
+    if not isinstance(command, str) or not command.strip():
+        return "Empty command."
+    if "\x00" in command:
+        return "Invalid command."
+    if len(command) > MAX_COMMAND_LENGTH:
+        return "Command is too long."
+    try:
+        root = workspace_root(workspace)
+    except WorkspaceViolation as e:
+        return str(e)
+
+    lowered = command.lower()
+    for pattern, reason in BLOCKED_COMMAND_PATTERNS:
+        if re.search(pattern, lowered):
+            return reason
+
+    segments = re.split(r"&&|\|\||[;|\n\r]|(?<![<>&])&(?![>&])", command)
+    for segment in segments:
+        tokens = segment.split()
+        if not tokens:
+            continue
+        first = _command_basename(tokens[0])
+        if first in DELETE_COMMANDS:
+            targets = []
+            for tok in tokens[1:]:
+                stripped = _strip_shell_noise(tok)
+                if not stripped or stripped.startswith("-") or re.fullmatch(r"/[A-Za-z?]", stripped):
+                    continue
+                targets.append(stripped)
+            if not targets:
+                return f"{first} needs an explicit workspace-relative target"
+            for target in targets:
+                if target in (".", "..", "*", "~", "/") or re.fullmatch(r"[A-Za-z]:[\\/]?", target):
+                    return "refusing to delete the workspace root, home folder, drive root or a wildcard"
+        for tok in tokens:
+            if _token_references_outside(tok, root):
+                return f"command references a path outside the workspace ({tok[:80]})"
+    return None
+
 
 def workspace_resources(workspace):
     root = pathlib.Path(workspace).resolve()
@@ -71,7 +250,7 @@ class StdioMcp:
         self.process = None
         self.lines = queue.Queue()
         self.counter = 0
-        env = os.environ.copy()
+        env = sandbox_env()
         env.update({str(k): str(v) for k, v in (config.get("env") or {}).items()})
         args = config.get("args") or []
         if not isinstance(config.get("command"), str) or not isinstance(args, list) or not all(isinstance(x, str) for x in args):
@@ -88,7 +267,7 @@ class StdioMcp:
         threading.Thread(target=read_lines, daemon=True).start()
         try:
             result = self.request("initialize", {"protocolVersion": "2025-11-25",
-                "capabilities": {}, "clientInfo": {"name": "Bag-v2", "version": "2.0.0"}})
+                "capabilities": {}, "clientInfo": {"name": "Bag-v2", "version": "2.0.1"}})
             if result.get("protocolVersion") not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
                 raise ValueError("Unsupported MCP protocol version.")
             self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -215,6 +394,122 @@ def run_helper(index, task, files, workspace, provider, key, model, base_url, lo
 PORT = 8100
 MAX_ITERS = 50
 
+# ── Context window accounting & auto-compaction ─────────────────────────────
+# Mirrors lib/context-usage.ts: when the agent loop's context approaches the
+# model window, older messages are summarized and dropped so long tasks keep
+# going instead of overflowing (Claude Code / Codex style compaction).
+DEFAULT_CONTEXT_WINDOW = 128000
+OLLAMA_CONTEXT_WINDOW = 8192
+MODEL_CONTEXT_WINDOWS = {
+    "openrouter/free": 131072,
+    "recursive/flint-v1.1:free": 131072,
+    "liquid/lfm-3-1.7b:free": 32768,
+    "meta-llama/llama-3.1-8b-instruct": 131072,
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": 131072,
+    "nvidia/nemotron-3.5-lightning:free": 131072,
+    "nvidia/nemotron-3.5-super-vl:free": 131072,
+    "mistralai/mistral-nemo": 131072,
+    "mistralai/mistral-small-24b-instruct-2501": 32768,
+    "mistralai/mistral-small-3.2-24b-instruct": 131072,
+    "qwen/qwen3-235b-a22b-2507": 131072,
+    "nvidia/nemotron-3-super-120b-a12b": 1048576,
+    "deepseek-ai/deepseek-v3.2": 131072,
+    "minimaxai/minimax-m2.7": 204800,
+    "z-ai/glm-5.1": 202752,
+    "moonshotai/kimi-k2.5": 102400,
+    "meta/llama-4-maverick": 1048576,
+    "google/gemma-4-31b-it": 131072,
+}
+COMPACT_THRESHOLD_RATIO = 0.78
+KEEP_RECENT_RATIO = 0.35
+
+
+def context_window_for(model):
+    if not model:
+        return DEFAULT_CONTEXT_WINDOW
+    if str(model).startswith("ollama:"):
+        return OLLAMA_CONTEXT_WINDOW
+    return MODEL_CONTEXT_WINDOWS.get(model, DEFAULT_CONTEXT_WINDOW)
+
+
+def estimate_tokens(text):
+    if not text:
+        return 0
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    other = len(text) - ascii_chars
+    return int(-(-(ascii_chars / 4 + other) // 1))
+
+
+def _message_tokens(message):
+    content = message.get("content")
+    text = content if isinstance(content, str) else (json.dumps(content) if content else "")
+    if message.get("tool_calls"):
+        text += json.dumps(message["tool_calls"])
+    return estimate_tokens(text) + 4
+
+
+def estimate_messages_tokens(messages):
+    return sum(_message_tokens(message) for message in messages)
+
+
+def _choose_keep_start(convo, budget):
+    tokens = 0
+    cut = len(convo)
+    for i in range(len(convo) - 1, -1, -1):
+        cost = _message_tokens(convo[i])
+        if i < len(convo) - 1 and tokens + cost > budget:
+            break
+        tokens += cost
+        cut = i
+    # Never start the kept tail with a tool result whose assistant call was summarized.
+    while cut < len(convo) and convo[cut].get("role") == "tool":
+        cut += 1
+    return cut
+
+
+def compact_messages(messages, window, provider, key, model, base_url):
+    """Summarize older agent messages; returns (new_messages, info or None)."""
+    if len(messages) <= 5:
+        return messages, None
+    system = messages[0]
+    convo = messages[1:]
+    before = estimate_messages_tokens(messages)
+    budget = max(400, int(window * KEEP_RECENT_RATIO) - estimate_tokens(str(system.get("content", ""))))
+    cut = _choose_keep_start(convo, budget)
+    if cut <= 0 or cut >= len(convo):
+        return messages, None
+    older = convo[:cut]
+    recent = convo[cut:]
+    parts = []
+    for message in older:
+        content = message.get("content") or ""
+        if message.get("tool_calls"):
+            content = str(content) + " [tool calls: " + json.dumps(message["tool_calls"])[:2000] + "]"
+        parts.append(f"{message.get('role', 'user')}: {str(content)[:4000]}")
+    transcript = "\n\n".join(parts)[-120000:]
+    summary = ""
+    try:
+        response = call_model(provider, key, model, [
+            {"role": "system", "content": "You compact agent conversation history. Reply with only a concise, factual summary."},
+            {"role": "user", "content": "Summarize the earlier part of this agent session so work can continue. Preserve: the user's goals and constraints, decisions made, files created or modified and their purpose, important command results and errors with fixes, and remaining work.\n\n" + transcript},
+        ], base_url=base_url, tool_list=[])
+        content = ((response.get("choices") or [{}])[0].get("message") or {}).get("content")
+        if isinstance(content, str):
+            summary = content.strip()
+    except Exception:
+        summary = ""
+    if not summary:
+        summary = "\n".join(parts[-12:])[-4000:]
+    summary = summary[:12000]
+    base_content = re.sub(
+        r"\n\nSummary of earlier agent activity \(older messages were compacted to fit the context window\):\n.*$",
+        "", str(system.get("content", "")), flags=re.S)
+    new_system = {**system, "content": base_content +
+                  "\n\nSummary of earlier agent activity (older messages were compacted to fit the context window):\n" + summary}
+    new_messages = [new_system] + recent
+    after = estimate_messages_tokens(new_messages)
+    return new_messages, {"compactedCount": len(older), "before": before, "after": after}
+
 # Load Bag-v2/.env so server keys work when no BYOK key is provided.
 def _load_env():
     here = os.path.dirname(os.path.abspath(__file__))
@@ -228,7 +523,7 @@ def _load_env():
             break
 if __name__ == "__main__":
     _load_env()
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 UPDATE_REPO = "hackathon17billioncedis/Bag-v1"
 UPDATE_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 
@@ -263,21 +558,38 @@ def exec_tool(name, args, workspace, mode="build"):
         return "plan mode: write_file and run_command are disabled; propose the change instead"
     try:
         if name == "list_files":
-            target = os.path.join(workspace, args.get("path", "."))
+            _, target = resolve_workspace_path(workspace, args.get("path", "."))
+            if not target.is_dir():
+                return "tool error: not a directory"
             return "\n".join(sorted(os.listdir(target))[:200])
         if name == "read_file":
-            with open(os.path.join(workspace, args["path"]), encoding="utf-8", errors="replace") as f:
+            _, target = resolve_workspace_path(workspace, args.get("path", ""), allow_root=False)
+            if not target.is_file():
+                return "tool error: file not found"
+            with open(target, encoding="utf-8", errors="replace") as f:
                 return f.read(20000)
         if name == "write_file":
-            dest = os.path.join(workspace, args["path"])
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, "w", encoding="utf-8") as f:
-                f.write(args.get("content", ""))
-            return f"wrote {args['path']} ({len(args.get('content',''))} bytes)"
+            root, target = resolve_workspace_path(workspace, args.get("path", ""), allow_root=False)
+            if ".git" in target.relative_to(root).parts:
+                raise WorkspaceViolation("Writing inside .git is blocked.")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            content = str(args.get("content", ""))
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(content)
+            return f"wrote {args['path']} ({len(content)} bytes)"
         if name == "run_command":
-            p = subprocess.run(args["command"], shell=True, cwd=workspace,
-                               capture_output=True, text=True, timeout=600)
+            command = args.get("command", "")
+            violation = command_policy_violation(command, workspace)
+            if violation:
+                return f"blocked by workspace security policy: {violation}"
+            root = workspace_root(workspace)
+            extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+            p = subprocess.run(command, shell=True, cwd=str(root),
+                               capture_output=True, text=True, timeout=600,
+                               env=sandbox_env(), **extra)
             return f"exit={p.returncode}\n--- stdout ---\n{p.stdout[-8000:]}\n--- stderr ---\n{p.stderr[-4000:]}"
+    except WorkspaceViolation as e:
+        return f"blocked by workspace security policy: {e}"
     except Exception as e:
         return f"tool error: {e}"
     return "unknown tool"
@@ -287,7 +599,10 @@ def call_model(provider, key, model, messages, base_url=None, tool_list=None):
     tool_list = (
         tool_list if tool_list is not None else (OLLAMA_TOOLS if provider == 'ollama' else TOOLS)
     )
-    body = json.dumps({"model": model, "messages": messages, "tools": tool_list, "temperature": 0.2}).encode()
+    body_obj = {"model": model, "messages": messages, "temperature": 0.2}
+    if tool_list:
+        body_obj["tools"] = tool_list
+    body = json.dumps(body_obj).encode()
     if provider == "ollama":
         url = (base_url or "http://127.0.0.1:11434").rstrip("/") + "/v1/chat/completions"
         headers = {"Content-Type": "application/json"}
@@ -426,13 +741,13 @@ class Handler(BaseHTTPRequestHandler):
             workspace = (qs.get("workspace") or [""])[0]
             sub = (qs.get("path") or ["."])[0]
             try:
-                target = os.path.join(workspace, sub) if workspace else sub
+                root, target = resolve_workspace_path(workspace, sub)
                 entries = []
                 for name in sorted(os.listdir(target))[:300]:
-                    full = os.path.join(target, name)
-                    entries.append({"name": name, "type": "dir" if os.path.isdir(full) else "file",
-                                    "size": os.path.getsize(full) if os.path.isfile(full) else None})
-                return self._json({"workspace": workspace, "path": sub, "entries": entries})
+                    full = target / name
+                    entries.append({"name": name, "type": "dir" if full.is_dir() else "file",
+                                    "size": full.stat().st_size if full.is_file() else None})
+                return self._json({"workspace": str(root), "path": sub, "entries": entries})
             except Exception as e:
                 return self._json({"error": str(e)}, 400)
         if self.path == "/health":
@@ -475,7 +790,13 @@ class Handler(BaseHTTPRequestHandler):
         key_env = {"openrouter": "OPENROUTER_API_KEY", "openai": "OPENAI_API_KEY", "nvidia": "NVIDIA_API_KEY"}
         key = data.get("apiKey") or os.environ.get(key_env.get(provider, ""), "")
         model = data.get("model", "")
-        workspace = data.get("workspace") or os.getcwd()
+        raw_workspace = data.get("workspace")
+        if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+            return self._json({"error": "Choose a workspace folder first."}, 400)
+        try:
+            workspace = str(workspace_root(raw_workspace))
+        except WorkspaceViolation as e:
+            return self._json({"error": str(e)}, 400)
         prompt = data.get("prompt", "")
         mode = "plan" if data.get("mode") == "plan" else "build"
         base_url = data.get("baseUrl") or os.environ.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434"
@@ -527,14 +848,39 @@ class Handler(BaseHTTPRequestHandler):
                     "Assign distinct files to helpers, review their results, and run checks yourself. "
                     "Avoid delegating overlapping work.")
             delegated = 0
+            usage_calls = 0
+            total_prompt_tokens = 0
+            last_usage = {"promptTokens": 0, "completionTokens": 0, "totalTokens": 0}
+            compactions = []
+            context_window = context_window_for(model)
             messages = build_messages(system_prompt, prompt, data.get("history"), data.get("context"))
             for _ in range(MAX_ITERS):
+                if estimate_messages_tokens(messages) >= context_window * COMPACT_THRESHOLD_RATIO:
+                    messages, info = compact_messages(messages, context_window, provider, key, model, base_url)
+                    if info:
+                        compactions.append(info)
+                        log.append({"tool": "context_compacted", "args": {
+                            "messages": info["compactedCount"], "before": info["before"], "after": info["after"]}})
                 resp = call_model(provider, key, model, messages, base_url=base_url, tool_list=tools)
+                usage = resp.get("usage") if isinstance(resp, dict) else None
+                if isinstance(usage, dict):
+                    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                    completion_tokens = int(usage.get("completion_tokens") or 0)
+                    if prompt_tokens or completion_tokens:
+                        last_usage = {
+                            "promptTokens": prompt_tokens,
+                            "completionTokens": completion_tokens,
+                            "totalTokens": int(usage.get("total_tokens") or (prompt_tokens + completion_tokens)),
+                        }
+                        usage_calls += 1
+                        total_prompt_tokens += prompt_tokens
+                usage_summary = {**last_usage, "calls": usage_calls, "totalPromptTokens": total_prompt_tokens}
                 msg = resp["choices"][0]["message"]
                 messages.append(msg)
                 calls = msg.get("tool_calls") or []
                 if not calls:
-                    return self._json({"status": "done", "reply": msg.get("content", ""), "log": log, "mode": mode})
+                    return self._json({"status": "done", "reply": msg.get("content", ""), "log": log, "mode": mode,
+                                       "usage": usage_summary, "compactions": compactions})
                 for call in calls:
                     fn = call["function"]
                     args = json.loads(fn.get("arguments") or "{}")
@@ -585,7 +931,9 @@ class Handler(BaseHTTPRequestHandler):
                         log.append({"tool": fn["name"], "args": args})
                         result = exec_tool(fn["name"], args, workspace, mode)
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-            return self._json({"status": "iter_limit", "log": log, "mode": mode})
+            return self._json({"status": "iter_limit", "log": log, "mode": mode,
+                               "usage": {**last_usage, "calls": usage_calls, "totalPromptTokens": total_prompt_tokens},
+                               "compactions": compactions})
         except urllib.error.HTTPError as e:
             return self._json({"error": e.read().decode()[:500]}, 502)
         except Exception as e:

@@ -2,11 +2,11 @@
 
 A Next.js + TypeScript AI assistant (Chat + local Agent mode), deployable on Vercel and installable as a Windows desktop app (Linux supported; macOS coming soon).
 
-**Download for end users:** https://bag-v.netlify.app (Windows installer + Linux bundle, macOS soon). Current release: **v2.0.0**.
+**Download for end users:** https://bag-v.netlify.app (Windows installer + Linux bundle, macOS soon). Current release: **v2.0.1**.
 
 ## Modes
 
-- **💬 Chat** — cloud chat in the browser/desktop. Model picker (OpenRouter + NVIDIA NIM), streaming replies, voice (dictation + TTS), file attachments, web search, canvas editor with TXT/PDF/Word export, persistent history + auto-memory in Neon.
+- **💬 Chat** — cloud chat in the browser/desktop. Model picker (OpenRouter + NVIDIA NIM), streaming replies, voice (dictation + TTS), file attachments, web search, canvas editor with TXT/PDF/Word export, persistent history in Neon, auto-memory in local SQLite.
 - **🤖 Agent** — local build mode, **locked until sign-in/sign-up**. The header toggle switches Chat ↔ Agent. In Agent mode, tasks run through the local agent service (`agent/agent_service.py`, `127.0.0.1:8100`) with your agentic model + BYOK key (or the Bag-v2 free token, see below): it can list/read/write files and run commands inside the workspace folder you provide, with a live tool log. Desktop/localhost only. The **Plan / Build** tabs next to the workspace picker switch between read-only investigation (`list_files`, `read_file`; proposes changes) and full edits/commands. **Browse…** opens the native folder picker. The desktop shell starts the agent service automatically if port 8100 is closed.
 - **🦙 Ollama** — Settings → Ollama lets you set the Ollama base URL (default `http://127.0.0.1:11434`), add models by name, or fetch installed models (`/api/tags`). Added models appear under **Ollama** in Chat. Agent mode currently offers only its curated coding models with documented tool support. Install from https://ollama.com, then `ollama pull llama3.2`.
 
@@ -14,15 +14,33 @@ A Next.js + TypeScript AI assistant (Chat + local Agent mode), deployable on Ver
 
 - **Email-code or password sign-in/up** — both methods work for every account (Sign in / Sign up tabs × Email code / Password). Passwords are stored only as scrypt hashes in Neon (`bag_user_password`); password attempts are rate-limited per email/IP.
 - **Free models without exposing the server key** — the real `OPENROUTER_API_KEY` stays server-side (Vercel env / local `.env`). On sign-in each user automatically gets a personal Bag-v2 token (`bag_live_…`, stored hashed in `bag_app_tokens`), which the Agent's `bagfree` provider and free chat use via the `/api/free-chat` proxy. Server-side enforcement: free-model allowlist + daily quota (default 100 requests/day, `FREE_USER_DAILY_LIMIT`). Paid models on the server key are rejected — they need the user's own BYOK key. Settings shows the masked token with a **Regenerate** button (old tokens are revoked immediately).
+- **Your free-tier usage** — signed-in users and guests can see their own consumption: a compact pill in the top bar (`12/100 free today`, click to open Settings) and a meter in **Settings → Bag-v2 free access** showing used / limit, remaining requests and the reset time (UTC midnight for users, next hour for guests). Powered by `GET /api/free-usage` (signed-in session or guest Bearer token); usage is counted in the same `bag_free_usage` buckets that enforce the quota for both chat and agent free-model calls.
 - **Guest preview** — logged-out visitors can click **Continue as guest** to mint a temporary 24h token limited to **Llama 3.1 8B only** (20 requests/hour per IP, `GUEST_HOURLY_LIMIT`). Agent mode stays locked for guests.
 - **Kill switches** — set `FREE_MODELS_ENABLED=false` and/or `GUEST_ENABLED=false` to disable free access / guest preview without a code change. Admins can also revoke individual tokens at `/admin`.
+
+## Memories in SQLite
+
+Saved memories (auto-derived notes + anything added/edited on `/memory`, and the context injected into chats/agent runs) are stored in a **local SQLite database** via Node's built-in `node:sqlite` — no native dependency, no extra package. Accounts, sessions, threads, messages, settings, feedback, app tokens and quotas stay in **Neon Postgres** as before.
+
+- Default file: `./data/memories.sqlite` (relative to the server's working directory; `data/` is git-ignored). Override with `MEMORY_SQLITE_PATH`.
+- Schema: `memories(id, user_id, text, created_at, source_chat_id)` + `memory_meta`. Per-user isolation is enforced on every query; notes are deduplicated case-insensitively and capped at 25 per user.
+- Existing memories from the old Neon `bag_memory` table are imported automatically the first time a user's memories are read (best-effort, once per user; Neon is left untouched).
+- Requires Node ≥ 22.5 (for `node:sqlite`). On a serverless/read-only filesystem (e.g. Vercel), point `MEMORY_SQLITE_PATH` at a writable persistent volume or run the desktop/local deployment — otherwise the memory API returns "storage unavailable".
+
+## Context window & auto-compaction
+
+Like Claude Code / Codex, the app shows how much of the model's context window is in use and compacts automatically when it fills up:
+
+- **Context meter** — shown above the composer in both Chat and Agent: `Context [bar] 8.4k / 128k · 7%` with a tooltip breaking down system prompt, memory, conversation and attachments. It turns amber at 70% and red at 90%. Chat counts are estimated from the outgoing prompt; Agent counts use the provider's measured `prompt_tokens + completion_tokens` from the latest model call when available (`lib/context-usage.ts` holds per-model window sizes, Ollama defaults to 8k).
+- **Chat auto-compaction** — when the outgoing prompt reaches 80% of the window, `/api/chat` summarizes older turns into a compact summary (same model/key as the chat, 30s timeout, deterministic extractive fallback if that fails), keeps the recent tail verbatim, and continues the reply. The response carries `X-Bag-Compaction` (summary + counts); the client stores it per thread, shows a `compacted` badge and a notice (`Context compacted — N earlier messages summarized to free ~X tokens`), and sends `compactedSummary` + only the recent messages on following turns so it is not re-summarized every time. Full history remains in Neon for display/export.
+- **Agent auto-compaction** — inside the tool loop (`agent/agent_service.py`), when the running context reaches 78% of the window, older steps (including tool calls/results) are summarized and replaced in the system prompt while recent steps stay verbatim. Tool-call/tool-result pairs are never split. A `context_compacted` entry appears in the tool log, and the run response returns `usage` (last `promptTokens`/`completionTokens`/`totalTokens`, `calls`, `totalPromptTokens`) and `compactions`, which are saved with the run so the meter and `compacted` badge survive reloads.
 
 ## Features
 
 - Chat UI with model board (verified OpenRouter models — dead/rate-limited free models are pruned regularly; see `lib/models.ts`)
 - Message feedback (thumbs up/down stored in Neon)
 - Chat rename / duplicate / delete from the sidebar thread menu
-- Memory management at `/memory` — view, edit, delete, add auto-derived notes
+- Memory management at `/memory` — view, edit, delete, add auto-derived notes (stored in local SQLite; see **Memories in SQLite** below)
 - Conversation export as JSON / Markdown / PDF (full thread, not just last reply)
 - Settings dialog — theme, default model, web-search default, TTS model, **BYOK API keys** (OpenRouter / OpenAI / NVIDIA) + custom model ID, persisted per user in Neon
 - Voice mode (STT via Whisper/Qwen ASR + on-device Whisper fallback, TTS via ElevenLabs/Fish Audio)
@@ -46,14 +64,14 @@ Bag-v2/
 ```
 
 - Build the shell: `cd desktop/tauri && cargo build --release` (Rust ≥1.77; deps pinned for current stable)
-- Compile installer: `ISCC.exe packaging\Bag-v2.iss` → `Downloads\Bag-v2-Setup-2.0.0.exe`
+- Compile installer: `ISCC.exe packaging\Bag-v2.iss` → `Downloads\Bag-v2-Setup-2.0.1.exe`
 - Install services (elevated): `deployment\windows\install-services.ps1 [-AppDir <Bag-v2 path>] [-AgentDir <agent path>]` — registers `BagV2.Web` (:3002) and `BagV2.Agent` (:8100) as auto-start Windows services via NSSM, with log rotation. Uninstall: `uninstall-services.ps1` (keeps `%ProgramData%\Bag-v2` data).
 - Ports are chosen to avoid collisions: 3000 = other local apps, 3100 may be taken — Bag-v2 web uses **3002**, agent **8100**.
 - Updates: publish a GitHub release `vX.Y.Z` with the Setup exe attached; users' **Check for updates** (Settings → via agent `/update/check`) then reports the new version + download link.
 
 ## Linux
 
-End users: download `Bag-v2-Linux-2.0.0.tar.gz` from the [download page](https://bag-v.netlify.app) (or the GitHub release), extract it, and run `./install-linux.sh`. Requires Node ≥18, npm, Python 3, curl, tar. It downloads the v2.0.0 source, builds the web app into `~/.local/share/Bag-v2`, creates `.env` from `.env.example` (fill in `DATABASE_URL`, `AUTH_SECRET`, `APP_NAME=Bag-v2`, provider keys), and installs a **Bag-v2** applications-menu launcher (`run-linux.sh` starts the agent on :8100 + web on :3002 and opens the browser). See `deployment/linux/README-linux.md`.
+End users: download `Bag-v2-Linux-2.0.1.tar.gz` from the [download page](https://bag-v.netlify.app) (or the GitHub release), extract it, and run `./install-linux.sh`. Requires Node ≥18, npm, Python 3, curl, tar. It downloads the v2.0.1 source, builds the web app into `~/.local/share/Bag-v2`, creates `.env` from `.env.example` (fill in `DATABASE_URL`, `AUTH_SECRET`, `APP_NAME=Bag-v2`, provider keys), and installs a **Bag-v2** applications-menu launcher (`run-linux.sh` starts the agent on :8100 + web on :3002 and opens the browser). See `deployment/linux/README-linux.md`.
 
 ## macOS
 
@@ -63,7 +81,8 @@ End users: download `Bag-v2-Linux-2.0.0.tar.gz` from the [download page](https:/
 
 - Next.js 15 App Router · React 19 · TypeScript
 - OpenRouter API (chat) · NVIDIA NIM API (chat/image/TTS/video) · OpenAI (BYOK)
-- Neon Postgres (`@neondatabase/serverless`) — threads, messages, memory, feedback, settings, OTPs, password hashes, app tokens
+- Neon Postgres (`@neondatabase/serverless`) — accounts, threads, messages, settings, feedback, OTPs, password hashes, app tokens, quotas
+- SQLite (`node:sqlite`, local file) — saved memories only
 - Python agent service (stdlib only) · Tauri 2 desktop shell · NSSM · Inno Setup
 
 ## Environment variables
@@ -87,6 +106,7 @@ GUEST_ENABLED=true                  # set false to disable guest preview tokens
 FREE_USER_DAILY_LIMIT=100           # free requests/day per signed-in user (server key)
 GUEST_HOURLY_LIMIT=20               # guest preview requests/hour per IP
 DATABASE_URL=postgresql://user:password@your-neon-host/neondb
+MEMORY_SQLITE_PATH=./data/memories.sqlite   # optional; local SQLite file for saved memories (default shown)
 ADMIN_EMAIL=you@example.com
 AUTH_SECRET=replace_with_a_long_random_secret
 SMTP_HOST=smtp.gmail.com
@@ -144,8 +164,11 @@ Vercel detects Next.js automatically. Set the env vars above in the project sett
 - `app/api/admin/free-tokens` — admin-only token list/revoke for the `/admin` dashboard.
 - `app/api/feedback`, `app/api/memory`, `app/api/settings`, `app/api/export/[id]`, `app/api/conversations/[id]` — feedback, memory CRUD, per-user settings, thread export/rename/duplicate/delete.
 - `lib/models.ts` — model board (chat + TTS), system prompt, model-id aliases. Free OpenRouter models are live-tested periodically; dead ones are removed.
-- `lib/persistence.ts` — all Neon access (threads, messages, memory, feedback, settings, admin overview, schema bootstrap).
-- `agent/agent_service.py` — local tool loop (`list_files`, `read_file`, `write_file`, `run_command`) against the user's provider/key/model; `GET /health`, `/version`, `/update/check`.
+- `lib/persistence.ts` — all Neon access (threads, messages, feedback, settings, admin overview, schema bootstrap); re-exports the memory helpers.
+- `lib/memory-store.ts` — SQLite-backed memory store (`getUserMemory`, `appendMemoryNote`, `updateMemoryItem`, `deleteMemoryItem`) + one-time import of legacy Neon memories.
+- `lib/context-usage.ts` — token estimation, per-model context windows, usage meter maths and compaction helpers (split/encode/decode/fallback summary).
+- `app/api/free-usage/route.ts` — per-user / per-guest free-tier usage summary (used, limit, remaining, reset time).
+- `agent/agent_service.py` — local tool loop (`list_files`, `read_file`, `write_file`, `run_command`) against the user's provider/key/model; workspace confinement + command policy (see **Agent Build security**); `GET /health`, `/version`, `/update/check`.
 
 ## Agent models and extensions
 
@@ -169,6 +192,18 @@ In Agent mode, open **Agent instructions, skills & MCP tools** after choosing a 
 ```
 
 The current integration supports local stdio servers using the MCP initialization handshake. Remote HTTP servers, resource/prompt discovery and newer stateless-only servers are not supported. Plan mode does not start MCP servers and uses its built-in read-only tools.
+
+## Agent Build security
+
+Agent **Build** executes tools without asking for approval on every action (Plan mode is read-only). Because of that, the local agent service (`agent/agent_service.py`) enforces workspace isolation and a command policy on every tool call — the same idea as Codex/Claude Code style sandboxed workspaces:
+
+- **Workspace confinement** — `list_files`, `read_file`, `write_file` and the `/files` listing endpoint only accept paths relative to the chosen workspace. Absolute paths, `..` traversal, `~`, drive/UNC paths and symlinks that resolve outside the workspace are rejected. Direct writes inside `.git/` are blocked. `/agent/run` requires an existing workspace folder.
+- **Command policy for `run_command`** — before a shell command runs it is checked for: privilege escalation (`sudo`, `runas`, `psexec`, `-Verb RunAs`), power/disk/boot commands (`shutdown`, `format`, `diskpart`, `bcdedit`), registry/service/account changes (`reg add`, `sc`, `net user`, `netsh`, `schtasks`, `wmic`, `takeown`), process termination (`taskkill`, `pkill`), download-and-execute / encoded payloads (`curl … | sh`, `Invoke-Expression`, `iex`, `-EncodedCommand`, `DownloadString`), reverse shells (`nc -e`, `/dev/tcp/`), credential theft (`.ssh`, `.aws`, `id_rsa`, `wallet.dat`, `lsass`, `/etc/shadow`, `%USERPROFILE%`, `$env:`), wildcard/root deletions (`rm -rf *`, `rm -rf /`, `del /s /q …`), and any argument referencing a path outside the workspace. Rejections are returned to the model and shown in the tool log as `blocked by workspace security policy: …`.
+- **Scrubbed child environment** — commands and MCP stdio servers do not inherit API keys, tokens, passwords, `DATABASE_URL` or SMTP/Resend secrets (`OPENROUTER_API_KEY`, `AUTH_SECRET`, etc. are stripped).
+- **Helper agents** — already limited to reading the workspace and writing only their explicitly assigned files; they cannot run commands, MCP tools or delegate.
+- **Scope note** — this is layered, cross-platform defence in depth for a local desktop agent, not an OS-level container sandbox. Point the agent at project folders you are comfortable letting it edit and run commands in; MCP servers you configure are launched as local processes with the workspace as their working directory.
+
+Tests: `tests/test_agent_security.py` covers path traversal, symlink escape, blocked/allowed command patterns, env scrubbing and the `/files` + `/agent/run` validation.
 
 ## Helper agents
 

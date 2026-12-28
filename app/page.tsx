@@ -1,6 +1,6 @@
 'use client'
 
-import { ChangeEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { ChangeEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   AudioLines,
@@ -42,6 +42,7 @@ import {
   APP_NAME,
   DEFAULT_MODEL,
   DEFAULT_TTS_MODEL,
+  SYSTEM_PROMPT,
   agentModelProvider,
   getAgentModelOptions,
   getModelOption,
@@ -49,6 +50,7 @@ import {
   TTS_MODEL_OPTIONS,
   type ModelOption,
 } from '@/lib/models'
+import { computeContextUsage, decodeCompaction, formatTokenCount } from '@/lib/context-usage'
 import {
   createFeedback,
   renameThread,
@@ -80,6 +82,21 @@ type AgentRun = {
   log: Array<{ tool: string; args: Record<string, unknown> }>
   status: string
   workspace: string
+  usage?: {
+    promptTokens: number
+    completionTokens: number
+    totalTokens: number
+    calls?: number
+    totalPromptTokens?: number
+  }
+}
+
+type CompactionState = {
+  summary: string
+  compactedCount: number
+  before: number
+  after: number
+  at: string
 }
 
 type MemoryItem = {
@@ -87,6 +104,18 @@ type MemoryItem = {
   text: string
   createdAt: string
   sourceChatId: string
+}
+
+type FreeUsage = {
+  scope: 'user' | 'guest'
+  enabled: boolean
+  period: 'day' | 'hour'
+  limit: number
+  used: number
+  remaining: number
+  resetsAt: string
+  models: string[]
+  storageAvailable: boolean
 }
 
 type UploadedFile = {
@@ -174,6 +203,7 @@ export default function HomePage() {
   const [guestToken, setGuestToken] = useState('')
   const [guestBusy, setGuestBusy] = useState(false)
   const [freeTokenStatus, setFreeTokenStatus] = useState('')
+  const [freeUsage, setFreeUsage] = useState<FreeUsage | null>(null)
   const [isSessionLoading, setIsSessionLoading] = useState(true)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
@@ -198,6 +228,24 @@ export default function HomePage() {
   const [searchStatus, setSearchStatus] = useState('')
   const [memory, setMemory] = useState<MemoryItem[]>([])
   const [isWorkspaceLoading, setIsWorkspaceLoading] = useState(true)
+  const [compaction, setCompaction] = useState<CompactionState | null>(null)
+  const [contextNotice, setContextNotice] = useState('')
+
+  const refreshFreeUsage = useCallback(async () => {
+    try {
+      const headers: Record<string, string> = {}
+      if (isGuest && guestToken) headers.Authorization = `Bearer ${guestToken}`
+      const response = await fetch(apiUrl('/api/free-usage'), { headers, cache: 'no-store' })
+      if (!response.ok) {
+        setFreeUsage(null)
+        return
+      }
+      const payload = (await response.json()) as FreeUsage
+      setFreeUsage(payload)
+    } catch {
+      // Keep the last known usage if the lookup fails.
+    }
+  }, [isGuest, guestToken])
 
   useEffect(() => {
     const query = historySearch.trim()
@@ -239,6 +287,10 @@ export default function HomePage() {
   // Settings (persisted to Neon)
   const [settings, setSettings] = useState<Record<string, string>>({})
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
+
+  useEffect(() => {
+    void refreshFreeUsage()
+  }, [refreshFreeUsage, sessionUser?.id, isSettingsOpen])
   const [mode, setMode] = useState<'chat' | 'agent'>('chat')
   const [workspace, setWorkspace] = useState('')
   const [isDesktopShell, setIsDesktopShell] = useState(false)
@@ -265,6 +317,65 @@ export default function HomePage() {
   const [agentRuns, setAgentRuns] = useState<AgentRun[]>([])
   const [agentFiles, setAgentFiles] = useState<Array<{ name: string; type: string; size: number | null }>>([])
   const agentAbortRef = useRef<AbortController | null>(null)
+
+  // Restore the compaction summary for the active chat thread (if any).
+  useEffect(() => {
+    if (mode !== 'chat') return
+    setContextNotice('')
+    if (!chatId) {
+      setCompaction(null)
+      return
+    }
+    try {
+      const raw = window.localStorage.getItem(`bag-v2:compaction:${chatId}`)
+      const parsed = raw ? (JSON.parse(raw) as CompactionState) : null
+      if (parsed && typeof parsed.summary === 'string' && Number.isFinite(parsed.compactedCount)) {
+        setCompaction(parsed)
+      } else {
+        setCompaction(null)
+      }
+    } catch {
+      setCompaction(null)
+    }
+  }, [chatId, mode])
+
+  const lastAgentUsage = useMemo(() => {
+    if (mode !== 'agent') return null
+    for (let i = agentRuns.length - 1; i >= 0; i -= 1) {
+      const usage = agentRuns[i]?.usage
+      if (usage && usage.promptTokens > 0) return usage
+    }
+    return null
+  }, [mode, agentRuns])
+
+  const activeCompaction = mode === 'chat' && compaction && compaction.compactedCount <= messages.length
+    ? compaction
+    : null
+
+  const contextUsage = useMemo(() => {
+    if (mode === 'agent') {
+      const baseSystem = `You are Bag-v2 Agent. Workspace: ${workspace || 'workspace'}. Build what the user asks using the tools. Finish with a short summary.`
+      return computeContextUsage({
+        modelId: model,
+        systemPrompt: baseSystem,
+        messages,
+        measured: !isSending && lastAgentUsage
+          ? { promptTokens: lastAgentUsage.promptTokens, completionTokens: lastAgentUsage.completionTokens }
+          : null,
+      })
+    }
+    const memoryList = sessionUser && !isGuest && settings.memoryEnabled !== 'false'
+      ? memory.slice(0, 25).map((item) => item.text)
+      : []
+    const conversationMessages = activeCompaction ? messages.slice(activeCompaction.compactedCount) : messages
+    return computeContextUsage({
+      modelId: model,
+      systemPrompt: activeCompaction ? `${SYSTEM_PROMPT}\n${activeCompaction.summary}` : SYSTEM_PROMPT,
+      memory: memoryList,
+      messages: conversationMessages,
+      attachments,
+    })
+  }, [mode, model, workspace, messages, memory, attachments, settings.memoryEnabled, sessionUser, isGuest, isSending, lastAgentUsage, activeCompaction])
 
   // Thread context menu (rename / duplicate / delete)
   const [threadMenuOpen, setThreadMenuOpen] = useState(false)
@@ -1359,6 +1470,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
       setMessages(nextMessages)
       setInput('')
       setError('')
+      setContextNotice('')
       setIsSending(true)
       setIsThinking(true)
       setAgentStatus('Agent working…')
@@ -1438,6 +1550,20 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         const run: AgentRun = {
           prompt: messageText, reply: payload.reply || (payload.status === 'iter_limit' ? 'Task reached the iteration limit.' : 'Agent finished.'),
           log: Array.isArray(payload.log) ? payload.log : [], status: payload.status || 'done', workspace,
+          ...(payload.usage && typeof payload.usage === 'object' ? {
+            usage: {
+              promptTokens: Number(payload.usage.promptTokens) || 0,
+              completionTokens: Number(payload.usage.completionTokens) || 0,
+              totalTokens: Number(payload.usage.totalTokens) || 0,
+              calls: Number(payload.usage.calls) || 0,
+              totalPromptTokens: Number(payload.usage.totalPromptTokens) || 0,
+            },
+          } : {}),
+        }
+        if (Array.isArray(payload.compactions) && payload.compactions.length > 0) {
+          const summarized = payload.compactions.reduce(
+            (sum: number, item: { compactedCount?: number }) => sum + (Number(item?.compactedCount) || 0), 0)
+          setContextNotice(`Context compacted — ${summarized} earlier step${summarized === 1 ? '' : 's'} summarized during this run.`)
         }
         setAgentLog(JSON.stringify(run.log, null, 1))
         setAgentStatus(run.status)
@@ -1478,6 +1604,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         setLiveAgentLog([])
         setIsSending(false)
         setIsThinking(false)
+        void refreshFreeUsage()
       }
       return
     }
@@ -1489,8 +1616,11 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     setMessages(nextMessages)
     setInput('')
     setError('')
+    setContextNotice('')
     setIsSending(true)
     setIsThinking(true)
+    const compactionOffset = activeCompaction ? activeCompaction.compactedCount : 0
+    const outboundMessages = compactionOffset > 0 ? nextMessages.slice(compactionOffset) : nextMessages
 
     try {
       if (!chatId) {
@@ -1515,7 +1645,8 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
           userId,
           userEmail: sessionUser?.email ?? '',
           chatId: activeChatId,
-          messages: nextMessages,
+          messages: outboundMessages,
+          ...(compactionOffset > 0 && activeCompaction ? { compactedSummary: activeCompaction.summary } : {}),
           attachments: outboundAttachments,
         }),
       })
@@ -1523,6 +1654,27 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
       if (!response.ok) {
         const payload = (await response.json().catch(() => ({}))) as { error?: string }
         throw new Error(payload.error ?? 'Chat request failed.')
+      }
+
+      const compactionHeader = response.headers.get('x-bag-compaction')
+      const compactionInfo = compactionHeader ? decodeCompaction(compactionHeader) : null
+      if (compactionInfo) {
+        const nextCompaction: CompactionState = {
+          summary: compactionInfo.summary,
+          compactedCount: compactionOffset + compactionInfo.compactedCount,
+          before: compactionInfo.before,
+          after: compactionInfo.after,
+          at: new Date().toISOString(),
+        }
+        setCompaction(nextCompaction)
+        try {
+          window.localStorage.setItem(`bag-v2:compaction:${activeChatId}`, JSON.stringify(nextCompaction))
+        } catch {
+          // Storage may be unavailable; compaction still applies to this session.
+        }
+        setContextNotice(
+          `Context compacted — ${compactionInfo.compactedCount} earlier message${compactionInfo.compactedCount === 1 ? '' : 's'} summarized to free ~${formatTokenCount(Math.max(0, compactionInfo.before - compactionInfo.after))} tokens.`,
+        )
       }
 
       if (!response.body) {
@@ -1634,6 +1786,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     } finally {
       setIsThinking(false)
       setIsSending(false)
+      void refreshFreeUsage()
     }
   }
 
@@ -2253,6 +2406,22 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             <span className="helper">Guest preview · Llama 3.1 8B only · sign in for all models + Agent</span>
           ) : null}
 
+          {freeUsage ? (
+            <button
+              type="button"
+              className={`free-usage-pill${freeUsage.enabled ? '' : ' off'}`}
+              onClick={() => setIsSettingsOpen(true)}
+              title={freeUsage.enabled
+                ? `Free tier: ${freeUsage.used} of ${freeUsage.limit} requests ${freeUsage.period === 'hour' ? 'this hour' : 'today'} — ${freeUsage.remaining} remaining`
+                : 'Free models are currently disabled'}
+            >
+              <span className={`free-usage-dot${freeUsage.remaining === 0 ? ' empty' : ''}`} />
+              {freeUsage.enabled
+                ? `${freeUsage.used}/${freeUsage.limit} free ${freeUsage.period === 'hour' ? 'this hour' : 'today'}`
+                : 'Free tier off'}
+            </button>
+          ) : null}
+
           <div className="model-picker">
             <button
               className="model-trigger"
@@ -2558,6 +2727,33 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                   {extensionNotice && <p role="status">{extensionNotice}</p>}
                 </details>
             )}
+            <div className="context-row">
+              <div
+                className={`context-meter${contextUsage.percent >= 90 ? ' danger' : contextUsage.percent >= 70 ? ' warn' : ''}`}
+                role="status"
+                title={[
+                  `${contextUsage.source === 'measured' ? 'Measured' : 'Estimated'} context usage`,
+                  `System prompt: ${formatTokenCount(contextUsage.breakdown.system)} tokens`,
+                  ...(contextUsage.breakdown.memory > 0 ? [`Memory: ${formatTokenCount(contextUsage.breakdown.memory)} tokens`] : []),
+                  `Conversation: ${formatTokenCount(contextUsage.breakdown.conversation)} tokens`,
+                  ...(contextUsage.breakdown.attachments > 0 ? [`Attachments: ${formatTokenCount(contextUsage.breakdown.attachments)} tokens`] : []),
+                  `Context window: ${formatTokenCount(contextUsage.window)} tokens · ${contextUsage.percent}% used · ${formatTokenCount(contextUsage.remaining)} left`,
+                ].join('\n')}
+              >
+                <span className="context-meter-label">Context</span>
+                <span className="context-meter-bar" aria-hidden="true">
+                  <span style={{ width: `${Math.min(100, Math.max(contextUsage.used > 0 ? 2 : 0, contextUsage.percent))}%` }} />
+                </span>
+                <span className="context-meter-value">
+                  {contextUsage.source === 'estimated' ? '~' : ''}{formatTokenCount(contextUsage.used)} / {formatTokenCount(contextUsage.window)} · {contextUsage.percent}%
+                </span>
+                {activeCompaction ? <span className="context-badge">compacted</span> : null}
+                {mode === 'agent' && agentRuns.at(-1)?.log?.some((entry) => entry.tool === 'context_compacted') ? (
+                  <span className="context-badge">compacted</span>
+                ) : null}
+              </div>
+              {contextNotice ? <span className="context-notice" role="status">{contextNotice}</span> : null}
+            </div>
             <form className="composer" onSubmit={handleSubmit}>
               <input ref={fileInputRef} type="file" className="sr-only" multiple onChange={handleAttachmentPick} />
 
@@ -3163,6 +3359,47 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                   (including Llama 3.1 8B) without exposing any API key. It is
                   created automatically when you sign in.
                 </p>
+                <div className="free-usage-card">
+                  <div className="free-usage-card-head">
+                    <span className="settings-label">Free tier usage</span>
+                    {freeUsage ? (
+                      <span className="helper">
+                        {freeUsage.enabled
+                          ? `${freeUsage.used} of ${freeUsage.limit} requests ${freeUsage.period === 'hour' ? 'this hour' : 'today'}`
+                          : 'Free models are currently disabled'}
+                      </span>
+                    ) : (
+                      <span className="helper">{sessionUser ? 'Loading…' : 'Sign in to view'}</span>
+                    )}
+                  </div>
+                  {freeUsage?.enabled ? (
+                    <>
+                      <div
+                        className="free-usage-bar"
+                        role="progressbar"
+                        aria-label="Free tier usage"
+                        aria-valuemin={0}
+                        aria-valuemax={freeUsage.limit}
+                        aria-valuenow={Math.min(freeUsage.used, freeUsage.limit)}
+                      >
+                        <span
+                          className={freeUsage.remaining === 0 ? 'full' : ''}
+                          style={{ width: `${Math.min(100, Math.round((freeUsage.used / Math.max(1, freeUsage.limit)) * 100))}%` }}
+                        />
+                      </div>
+                      <p className="helper">
+                        {freeUsage.remaining === 0
+                          ? 'Limit reached — resets '
+                          : `${freeUsage.remaining} remaining — resets `}
+                        {new Date(freeUsage.resetsAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' })} UTC
+                        {freeUsage.scope === 'guest' ? ' · Guest preview: Llama 3.1 8B only' : ''}
+                      </p>
+                    </>
+                  ) : null}
+                  {freeUsage && !freeUsage.enabled ? (
+                    <p className="helper">Free models are turned off on this server right now. Add your own API key in Settings for unlimited use.</p>
+                  ) : null}
+                </div>
                 <div className="settings-row">
                   <span className="settings-label">Token</span>
                   <span className="helper">

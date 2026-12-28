@@ -2,6 +2,16 @@ import { neon } from '@neondatabase/serverless'
 import { DEFAULT_MODEL } from '@/lib/models'
 import { relevantHistory } from '@/lib/memory-context'
 
+// Saved memories live in local SQLite (see lib/memory-store.ts); users,
+// threads, messages, settings, tokens and feedback stay in Neon.
+export type { MemoryItem } from '@/lib/memory-store'
+export {
+  getUserMemory,
+  appendMemoryNote,
+  updateMemoryItem,
+  deleteMemoryItem,
+} from '@/lib/memory-store'
+
 export type ChatRole = 'user' | 'assistant'
 
 export type ChatEntry = {
@@ -25,19 +35,21 @@ export type ConversationThread = {
   workspace: string
 }
 
+export type AgentUsage = {
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+  calls?: number
+  totalPromptTokens?: number
+}
+
 export type AgentRun = {
   prompt: string
   reply: string
   log: Array<{ tool: string; args: Record<string, unknown> }>
   status: string
   workspace: string
-}
-
-export type MemoryItem = {
-  id: string
-  text: string
-  createdAt: string
-  sourceChatId: string
+  usage?: AgentUsage
 }
 
 type QueryFn = <TResult = Record<string, unknown>[]>(
@@ -387,51 +399,6 @@ export async function getConversationHistory(userId: string, chatId?: string) {
   }
 }
 
-export async function getUserMemory(userId: string) {
-  try {
-    const sql = await getSql()
-    if (!sql) {
-      return { storageAvailable: false, items: [] as MemoryItem[] }
-    }
-
-    const rows = await sql<{ items: unknown }[]>`
-      SELECT items
-      FROM bag_memory
-      WHERE user_id = ${userId}
-    `
-    const raw = rows[0]?.items
-
-    if (!Array.isArray(raw)) {
-      return { storageAvailable: true, items: [] as MemoryItem[] }
-    }
-
-    const items = (raw as unknown[])
-      .map((entry): MemoryItem | null => {
-        if (!entry || typeof entry !== 'object') {
-          return null
-        }
-
-        const parsed = entry as Partial<MemoryItem>
-        if (typeof parsed.id !== 'string' || typeof parsed.text !== 'string') {
-          return null
-        }
-
-        return {
-          id: parsed.id,
-          text: parsed.text,
-          createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
-          sourceChatId: typeof parsed.sourceChatId === 'string' ? parsed.sourceChatId : '',
-        }
-      })
-      .filter((entry): entry is MemoryItem => Boolean(entry))
-      .reverse()
-
-    return { storageAvailable: true, items }
-  } catch {
-    return { storageAvailable: false, items: [] as MemoryItem[] }
-  }
-}
-
 export async function getRelevantChatHistory(userId: string, chatId: string, query: string) {
   try {
     const sql = await getSql()
@@ -485,45 +452,6 @@ export async function saveAgentRun(userId: string, chatId: string, run: AgentRun
     return user.storageAvailable && assistant.storageAvailable
   } catch {
     return false
-  }
-}
-
-export async function appendMemoryNote(userId: string, note: MemoryItem) {
-  try {
-    const sql = await getSql()
-    if (!sql) {
-      return { storageAvailable: false }
-    }
-
-    const rows = await sql<{ items: unknown }[]>`
-      SELECT items
-      FROM bag_memory
-      WHERE user_id = ${userId}
-    `
-    const raw = rows[0]?.items
-    const existing = Array.isArray(raw) ? (raw as unknown[]) : []
-
-    const deduped = existing.filter((entry) => {
-      if (!entry || typeof entry !== 'object') {
-        return true
-      }
-
-      const parsed = entry as Partial<MemoryItem>
-      return parsed.text?.trim().toLowerCase() !== note.text.trim().toLowerCase()
-    })
-
-    const next = [...deduped, note].slice(-25)
-
-    await sql`
-      INSERT INTO bag_memory (user_id, items, updated_at)
-      VALUES (${userId}, ${JSON.stringify(next)}::jsonb, now())
-      ON CONFLICT (user_id)
-      DO UPDATE SET items = EXCLUDED.items, updated_at = now()
-    `
-
-    return { storageAvailable: true }
-  } catch {
-    return { storageAvailable: false }
   }
 }
 
@@ -1022,99 +950,6 @@ export async function deleteThread(
     return { ok: true }
   } catch {
     return { ok: false, error: 'Failed to delete thread.' }
-  }
-}
-
-/* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-   Memory edit / delete
-   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
-
-export async function updateMemoryItem(
-  userId: string,
-  memoryId: string,
-  newText: string,
-): Promise<{ ok: boolean; error?: string }> {
-  await ensureExtendedTables()
-  const sql = await _getSql()
-  if (!sql) {
-    return { ok: false, error: 'Storage unavailable.' }
-  }
-
-  try {
-    const rows = await sql<{ items: unknown }[]>`
-      SELECT items
-      FROM bag_memory
-      WHERE user_id = ${userId}
-    `
-    const raw = rows[0]?.items
-    const existing = Array.isArray(raw) ? (raw as unknown[]) : []
-
-    const found = existing.some(
-      (entry) => entry && typeof entry === 'object' && (entry as Partial<MemoryItem>).id === memoryId,
-    )
-    if (!found) {
-      return { ok: false, error: 'Memory item not found.' }
-    }
-
-    const next = existing.map((entry) => {
-      if (entry && typeof entry === 'object' && (entry as Partial<MemoryItem>).id === memoryId) {
-        return { ...(entry as Record<string, unknown>), text: newText }
-      }
-      return entry
-    })
-
-    await sql`
-      UPDATE bag_memory
-      SET items = ${JSON.stringify(next)}::jsonb, updated_at = now()
-      WHERE user_id = ${userId}
-    `
-
-    return { ok: true }
-  } catch {
-    return { ok: false, error: 'Failed to update memory item.' }
-  }
-}
-
-export async function deleteMemoryItem(
-  userId: string,
-  memoryId: string,
-): Promise<{ ok: boolean; error?: string }> {
-  await ensureExtendedTables()
-  const sql = await _getSql()
-  if (!sql) {
-    return { ok: false, error: 'Storage unavailable.' }
-  }
-
-  try {
-    const rows = await sql<{ items: unknown }[]>`
-      SELECT items
-      FROM bag_memory
-      WHERE user_id = ${userId}
-    `
-    const raw = rows[0]?.items
-    const existing = Array.isArray(raw) ? (raw as unknown[]) : []
-
-    const found = existing.some(
-      (entry) => entry && typeof entry === 'object' && (entry as Partial<MemoryItem>).id === memoryId,
-    )
-    if (!found) {
-      return { ok: false, error: 'Memory item not found.' }
-    }
-
-    const next = existing.filter(
-      (entry) =>
-        !(entry && typeof entry === 'object' && (entry as Partial<MemoryItem>).id === memoryId),
-    )
-
-    await sql`
-      UPDATE bag_memory
-      SET items = ${JSON.stringify(next)}::jsonb, updated_at = now()
-      WHERE user_id = ${userId}
-    `
-
-    return { ok: true }
-  } catch {
-    return { ok: false, error: 'Failed to delete memory item.' }
   }
 }
 
