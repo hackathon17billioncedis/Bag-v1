@@ -36,11 +36,11 @@ async function sendViaResend(to: string, otp: string): Promise<boolean> {
   // Resend only allows its onboarding sender until your own domain is verified.
   const from = configuredFrom && !/@gmail\.com\s*>?$/.test(configuredFrom)
     ? configuredFrom
-    : 'Bag-v1 <onboarding@resend.dev>'
+    : 'Bag-v2 <onboarding@resend.dev>'
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from, to, subject: 'Your Bag-v1 login code', text: `Your Bag-v1 login code is ${otp}. It expires in 10 minutes.` }),
+    body: JSON.stringify({ from, to, subject: 'Your Bag-v2 login code', text: `Your Bag-v2 login code is ${otp}. It expires in 10 minutes.` }),
   })
   return res.ok
 }
@@ -63,9 +63,9 @@ async function sendWithRetry(to: string, otp: string): Promise<void> {
       await transporter.sendMail({
         from: smtp.from,
         to,
-        subject: 'Your Bag-v1 login code',
-        text: `Your Bag-v1 login code is ${otp}. It expires in 10 minutes.`,
-        html: `<p>Your Bag-v1 login code is <strong>${otp}</strong>. It expires in 10 minutes.</p>`,
+        subject: 'Your Bag-v2 login code',
+        text: `Your Bag-v2 login code is ${otp}. It expires in 10 minutes.`,
+        html: `<p>Your Bag-v2 login code is <strong>${otp}</strong>. It expires in 10 minutes.</p>`,
       })
       return
     } catch (error) {

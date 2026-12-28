@@ -1,5 +1,5 @@
 /* ============================================================
-   Bag-v1 — UI v2
+   Bag-v2 — UI v2
    Clean harness-style design system: dark by default,
    sidebar + single stage, chat and agent as first-class modes.
    ============================================================ */
@@ -428,7 +428,7 @@ a {
   position: fixed;
   inset: -40px;
   z-index: -1;
-  background: url("/Bag-v1-UI.png") center / cover no-repeat;
+  background: url("/Bag-v2-UI.png") center / cover no-repeat;
   filter: blur(14px) brightness(0.6) saturate(0.9);
   opacity: 0.34;
   pointer-events: none;
@@ -2526,3 +2526,174 @@ a {
     background: rgba(20, 22, 30, 0.45);
   }
 }
+
+/* Keep each pane within the window, including when the desktop is resized. */
+.app {
+  height: 100dvh;
+  color: var(--text);
+}
+.app .main, .app .sidebar {
+  height: 100%;
+  min-height: 0;
+}
+.sidebar-backdrop { display: none; }
+.messages > :not(.hero), .agent-timeline > * { flex-shrink: 0; }
+.messages, .stage, .agent-stage, .composer-dock, .settings-body {
+  min-width: 0;
+}
+.messages { overscroll-behavior: contain; }
+.message, .bubble { min-width: 0; overflow-wrap: anywhere; }
+.message-actions, .thread-more { opacity: 0.65; }
+.message:hover .message-actions, .message:focus-within .message-actions,
+.thread-row:hover .thread-more, .thread-row:focus-within .thread-more { opacity: 1; }
+.assistant-message { white-space: normal; }
+.assistant-message > :first-child { margin-top: 0; }
+.assistant-message > :last-child { margin-bottom: 0; }
+.assistant-message p { margin: 0 0 12px; white-space: pre-wrap; }
+.assistant-message ul, .assistant-message ol { margin: 8px 0 14px; padding-left: 24px; }
+.reply-heading { font-size: 1.12em; font-weight: 700; margin: 16px 0 8px; }
+.assistant-message code { font-family: var(--mono); font-size: 0.9em; }
+.assistant-message p code, .assistant-message li code {
+  background: var(--panel-3);
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.reply-code {
+  margin: 12px 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg-soft);
+}
+.reply-code-label {
+  padding: 5px 12px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.reply-code pre { margin: 0; padding: 12px; overflow: auto; white-space: pre; }
+.model-trigger-copy strong, .thread-title, .thread-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-trigger-copy strong { max-width: 100%; }
+.model-trigger svg, .topbar > button { flex: none; }
+.model-popover { max-width: calc(100vw - 24px); max-height: min(440px, calc(100dvh - 80px)); }
+.composer-row { flex-wrap: wrap; }
+.composer textarea:focus-visible { outline: none; }
+.composer:focus-within { border-color: var(--accent-line); }
+button:focus-visible, a:focus-visible, select:focus-visible {
+  outline: 2px solid var(--accent-hover);
+  outline-offset: 2px;
+}
+.inspector-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-weight: 600;
+  padding: 4px 0;
+}
+.inspector-toggle[aria-expanded="false"] svg { transform: rotate(180deg); }
+.inspector-content { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.agent-stage.inspector-closed { grid-template-columns: minmax(0, 1fr) 210px; }
+.agent-inspector { min-width: 0; }
+.agent-tool-args, .agent-run-reply, .agent-run-prompt, .memory-note { overflow-wrap: anywhere; }
+.settings-body { min-height: 0; overscroll-behavior: contain; }
+.auth-screen, .boot-screen { height: 100dvh; overflow-y: auto; }
+@media (max-width: 980px) {
+  .app .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 79;
+    background: rgba(0, 0, 0, 0.55);
+    border: 0;
+  }
+  .app .sidebar { width: min(280px, 86vw); z-index: 80; }
+  .agent-stage, .agent-stage.inspector-closed {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+  .agent-inspector { max-height: 35dvh; padding: 8px 16px; }
+}
+@media (max-width: 640px) {
+  .topbar { gap: 6px; padding: 0 10px; }
+  .topbar-spacer { min-width: 0; }
+  .model-picker { min-width: 0; }
+  .model-trigger { max-width: min(150px, 32vw); gap: 4px; padding: 6px; }
+  .mode-tabs { flex: none; }
+  .mode-tabs button { padding: 6px; gap: 4px; }
+  .messages { padding: 16px 12px 8px; }
+  .hero { padding: 20px 0; }
+  .composer-dock { padding: 8px 10px; }
+  .composer { padding: 9px; border-radius: 14px; }
+  .composer-row { gap: 2px; }
+  .composer-row .grow { min-width: 0; }
+  .agent-workspace { min-width: min(160px, 100%); }
+  .settings-dialog { padding: 10px; }
+  .settings-card { max-height: 94dvh; }
+  .settings-row { flex-wrap: wrap; gap: 6px; }
+  .settings-select { max-width: 100%; width: 100%; }
+  .settings-head, .settings-body { padding-left: 14px; padding-right: 14px; }
+  .memory-item { flex-wrap: wrap; }
+  .app-shell .container { padding-left: 12px; padding-right: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}
+
+.tts-select { max-width: 190px; }
+
+.history-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  margin: 0 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  color: var(--muted);
+  background: var(--panel);
+}
+.history-search:focus-within { border-color: var(--accent-line); }
+.history-search svg { flex: none; }
+.history-search input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+.sidebar-memory-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.sidebar-memory-link:hover { color: var(--text); }
+.memory-panel form { margin-bottom: 16px; }
+
+.agent-extensions {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border, #454545);
+  border-radius: 12px;
+  font-size: 13px;
+  max-height: min(38vh, 320px);
+  overflow: auto;
+}
+.agent-extensions summary { cursor: pointer; font-weight: 600; }
+.agent-extensions label { display: flex; align-items: center; gap: 8px; margin: 8px 0; overflow-wrap: anywhere; }
+.agent-extensions p { margin: 7px 0; opacity: .8; }
+.agent-extensions textarea { width: 100%; resize: vertical; color: inherit; background: transparent; border: 1px solid var(--border, #777); border-radius: 8px; padding: 8px; font-family: monospace; }

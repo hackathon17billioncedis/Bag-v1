@@ -1,21 +1,21 @@
-; Bag-v1 Desktop installer (Inno Setup 6). Ships ONLY the Tauri exe + icon.
+; Bag-v2 Desktop installer (Inno Setup 6). Ships ONLY the Tauri exe + icon.
 ; Secrets/DATABASE_URL are never bundled. Service install is a separate admin step.
-#define MyAppName "Bag-v1"
-#define MyAppVersion "1.0.2"
-#define MyAppExeName "bag-v1.exe"
+#define MyAppName "Bag-v2"
+#define MyAppVersion "2.0.0"
+#define MyAppExeName "bag-v2.exe"
 
 [Setup]
-AppId={{8F3E2A1B-4C5D-4E6F-9A0B-1C2D3E4F5A6B}
+AppId={{B7C4E9D2-5A61-4F83-A2C8-3D9E1F6B7C4A}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-AppPublisher=Bag-v1
-DefaultDirName={autopf}\Bag-v1
+AppPublisher=Bag-v2
+DefaultDirName={autopf}\Bag-v2
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=C:\Users\Bag-5\Downloads
-OutputBaseFilename=Bag-v1-Setup-{#MyAppVersion}
+OutputBaseFilename=Bag-v2-Setup-{#MyAppVersion}
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
@@ -31,8 +31,8 @@ Source: "..\desktop\tauri\target\release\{#MyAppExeName}"; DestDir: "{app}"; Fla
 Source: "..\desktop\tauri\icons\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Bag-v1"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\Bag-v1"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\Bag-v2"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autodesktop}\Bag-v2"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName,'&','&&')}}"; Flags: nowait postinstall skipifsilent

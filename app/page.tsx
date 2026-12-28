@@ -33,6 +33,7 @@ import {
   X,
 } from 'lucide-react'
 import Image from 'next/image'
+import { AssistantMessage } from '@/components/assistant-message'
 import { EmailOTPAuth } from '@/components/email-otp-auth'
 import { PasswordAuth } from '@/components/password-auth'
 import { apiUrl } from '@/lib/client-config'
@@ -41,6 +42,8 @@ import {
   APP_NAME,
   DEFAULT_MODEL,
   DEFAULT_TTS_MODEL,
+  agentModelProvider,
+  getAgentModelOptions,
   getModelOption,
   getModelOptions,
   TTS_MODEL_OPTIONS,
@@ -51,7 +54,7 @@ import {
   renameThread,
   duplicateThread,
   deleteThread,
-} from '@/lib/persistence'
+} from '@/lib/client-conversations'
 
 type ChatMessage = {
   role: 'user' | 'assistant'
@@ -67,6 +70,16 @@ type ConversationThread = {
   lastMessageAt: string | null
   lastMessagePreview: string | null
   lastModel: string | null
+  kind?: 'chat' | 'agent'
+  workspace?: string
+}
+
+type AgentRun = {
+  prompt: string
+  reply: string
+  log: Array<{ tool: string; args: Record<string, unknown> }>
+  status: string
+  workspace: string
 }
 
 type MemoryItem = {
@@ -113,7 +126,7 @@ function normalizeFilename(seed: string) {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 48) || 'bag-v1'
+    .slice(0, 48) || 'bag-v2'
 }
 
 function formatAssistantDisplayText(text: string) {
@@ -173,10 +186,39 @@ export default function HomePage() {
   const [isToolMenuOpen, setIsToolMenuOpen] = useState(false)
   const [activeToolPanel, setActiveToolPanel] = useState<'canvas' | null>(null)
   const [isSidebarOpen, setIsSidebarOpen] = useState(true)
+  const [isInspectorOpen, setIsInspectorOpen] = useState(true)
   const [chatId, setChatId] = useState('')
   const [threads, setThreads] = useState<ConversationThread[]>([])
+  const [historySearch, setHistorySearch] = useState('')
+  const [searchResults, setSearchResults] = useState<ConversationThread[]>([])
+  const [searchStatus, setSearchStatus] = useState('')
   const [memory, setMemory] = useState<MemoryItem[]>([])
   const [isWorkspaceLoading, setIsWorkspaceLoading] = useState(true)
+
+  useEffect(() => {
+    const query = historySearch.trim()
+    if (!query) {
+      setSearchResults([])
+      setSearchStatus('')
+      return
+    }
+    const controller = new AbortController()
+    setSearchStatus('Searching…')
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch(apiUrl(`/api/conversations?q=${encodeURIComponent(query)}`), { signal: controller.signal })
+        if (!response.ok) throw new Error('Search failed')
+        const payload = await response.json() as { threads?: ConversationThread[] }
+        if (!controller.signal.aborted) {
+          setSearchResults(payload.threads ?? [])
+          setSearchStatus('')
+        }
+      } catch {
+        if (!controller.signal.aborted) setSearchStatus('Could not search chats.')
+      }
+    }, 250)
+    return () => { window.clearTimeout(timer); controller.abort() }
+  }, [historySearch])
 
   const [ttsModel, setTtsModel] = useState(DEFAULT_TTS_MODEL)
   const [isVoiceMode, setIsVoiceMode] = useState(false)
@@ -198,11 +240,25 @@ export default function HomePage() {
   const [isDesktopShell, setIsDesktopShell] = useState(false)
   const [isPickingFolder, setIsPickingFolder] = useState(false)
   const [agentMode, setAgentMode] = useState<'plan' | 'build'>('build')
+  const [swarmEnabled, setSwarmEnabled] = useState(true)
+  const [helperModel, setHelperModel] = useState('')
+  const [liveAgentLog, setLiveAgentLog] = useState<Array<{tool: string; args: Record<string, unknown>}>>([])
+  const [useWorkspaceAgents, setUseWorkspaceAgents] = useState(false)
+  const [selectedSkills, setSelectedSkills] = useState<string[]>([])
+  const [agentResources, setAgentResources] = useState<{agents: boolean; skills: string[]} | null>(null)
+  const [useMcp, setUseMcp] = useState(false)
+  const [mcpConfig, setMcpConfig] = useState('{"mcpServers":{}}')
+  const [extensionNotice, setExtensionNotice] = useState('')
+  useEffect(() => {
+    setAgentResources(null)
+    setSelectedSkills([])
+    setExtensionNotice('')
+  }, [workspace])
   const [newOllamaModel, setNewOllamaModel] = useState('')
   const [ollamaStatus, setOllamaStatus] = useState('')
   const [agentLog, setAgentLog] = useState('')
   const [agentStatus, setAgentStatus] = useState('')
-  const [agentRuns, setAgentRuns] = useState<Array<{ prompt: string; reply: string; log: Array<{ tool: string; args: Record<string, unknown> }>; status: string }>>([])
+  const [agentRuns, setAgentRuns] = useState<AgentRun[]>([])
   const [agentFiles, setAgentFiles] = useState<Array<{ name: string; type: string; size: number | null }>>([])
   const agentAbortRef = useRef<AbortController | null>(null)
 
@@ -220,6 +276,9 @@ export default function HomePage() {
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
   const lastMessageCountRef = useRef(0)
+  const conversationRequestRef = useRef(0)
+  const [isLoadingConversation, setIsLoadingConversation] = useState(false)
+  const [settingsNotice, setSettingsNotice] = useState('')
   const recognitionRef = useRef<VoiceRecognition | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const canvasRef = useRef<HTMLTextAreaElement | null>(null)
@@ -259,8 +318,10 @@ export default function HomePage() {
   )
   const canUseAdvancedTools = Boolean(sessionUser)
   const visibleModelOptions = useMemo(
-    () => (canUseAdvancedTools ? modelOptions : [getModelOption(DEFAULT_MODEL)]),
-    [canUseAdvancedTools, modelOptions],
+    () => mode === 'agent'
+      ? (canUseAdvancedTools ? getAgentModelOptions(modelOptions) : [])
+      : (canUseAdvancedTools ? modelOptions : [getModelOption(DEFAULT_MODEL)]),
+    [canUseAdvancedTools, mode, modelOptions],
   )
   const groupedModelOptions = useMemo(() => {
     const groups = new Map<string, ModelOption[]>()
@@ -274,7 +335,7 @@ export default function HomePage() {
     return Array.from(groups.entries()).map(([category, options]) => ({ category, options }))
   }, [visibleModelOptions])
 
-  const syncWorkspace = async (nextChatId?: string, nextMessage?: ChatMessage[]) => {
+  const syncWorkspace = async (nextChatId?: string, nextMessage?: ChatMessage[], refreshOnly = false) => {
     if (!sessionUser?.id) {
       return
     }
@@ -299,10 +360,10 @@ export default function HomePage() {
         setMemory(payload.memory)
       }
 
-      const resolvedChatId = nextChatId ?? payload.activeChatId ?? chatId
-      if (resolvedChatId) {
+      const resolvedChatId = nextChatId
+      if (resolvedChatId && !refreshOnly) {
         setChatId(resolvedChatId)
-        window.localStorage.setItem(`bag-v1:active-chat:${sessionUser.id}`, resolvedChatId)
+        window.localStorage.setItem(`bag-v1:active-chat:${sessionUser.id}${mode === 'agent' ? ':agent' : ''}`, resolvedChatId)
       }
 
       if (Array.isArray(nextMessage) && nextMessage.length > 0) {
@@ -313,25 +374,48 @@ export default function HomePage() {
     }
   }
 
-  const loadConversation = async (conversationId: string) => {
+  const loadConversation = async (conversationId: string, requestedKind?: 'chat' | 'agent') => {
     if (!sessionUser?.id) {
       return
     }
 
-    setChatId(conversationId)
+    const request = ++conversationRequestRef.current
+    setIsLoadingConversation(true)
     setActiveToolPanel(null)
     setError('')
 
     try {
-      const response = await fetch(apiUrl(`/api/history?chatId=${encodeURIComponent(conversationId)}`))
-      if (!response.ok) {
-        return
-      }
+      const thread = threads.find((item) => item.id === conversationId)
+      const kind = requestedKind ?? thread?.kind ?? 'chat'
+      const response = await fetch(apiUrl(kind === 'agent'
+        ? `/api/agent/runs?chatId=${encodeURIComponent(conversationId)}`
+        : `/api/history?chatId=${encodeURIComponent(conversationId)}`))
+      if (!response.ok) throw new Error('Could not load this conversation.')
 
       const payload = (await response.json()) as {
         entries?: Array<{ role: 'user' | 'assistant'; content: string }>
+        runs?: AgentRun[]
       }
 
+      if (request !== conversationRequestRef.current) return
+      setChatId(conversationId)
+      setMode(kind)
+      window.localStorage.setItem(`bag-v1:mode:${sessionUser.id}`, kind)
+      if (kind === 'agent') {
+        const runs = payload.runs ?? []
+        setAgentRuns(runs)
+        setAgentLog(runs.length ? JSON.stringify(runs.at(-1)?.log ?? [], null, 2) : '')
+        setAgentFiles([])
+        setWorkspace(runs.at(-1)?.workspace || thread?.workspace || '')
+        setMessages(runs.flatMap((run) => [
+          { role: 'user' as const, content: run.prompt },
+          { role: 'assistant' as const, content: run.reply },
+        ]))
+        setCanvasText(runs.at(-1)?.reply ?? '')
+        window.localStorage.setItem(`bag-v1:active-chat:${sessionUser.id}:agent`, conversationId)
+        return
+      }
+      setFeedbackSent(new Set())
       const entries = Array.isArray(payload.entries)
         ? payload.entries.map((entry) => ({
             role: entry.role,
@@ -343,49 +427,83 @@ export default function HomePage() {
       setCanvasText(entries.filter((entry) => entry.role === 'assistant').at(-1)?.content ?? '')
       window.localStorage.setItem(`bag-v1:active-chat:${sessionUser.id}`, conversationId)
     } catch {
-      // Ignore load errors.
+      if (request === conversationRequestRef.current) setError('Could not load this conversation. Please try again.')
+    } finally {
+      if (request === conversationRequestRef.current) setIsLoadingConversation(false)
     }
   }
 
   const startNewConversation = async () => {
+    if (sendingRef.current) return
+    ++conversationRequestRef.current
+    setIsLoadingConversation(false)
+    setChatId('')
     setMessages([])
     setInput('')
     setError('')
     setCanvasText('')
     setActiveToolPanel(null)
+    setFeedbackSent(new Set())
+    setAgentRuns([])
+    setAgentLog('')
+    setAgentFiles([])
+    if (mode === 'agent') setWorkspace('')
+    if (sessionUser) window.localStorage.removeItem(`bag-v1:active-chat:${sessionUser.id}${mode === 'agent' ? ':agent' : ''}`)
+  }
 
-    if (!sessionUser?.id) {
-      const nextId = crypto.randomUUID()
-      setChatId(nextId)
-      return
+  const switchMode = (next: 'chat' | 'agent') => {
+    if (next === mode || isSending) return
+    if (sessionUser) {
+      window.localStorage.setItem(`bag-v1:model:${sessionUser.id}:${mode}`, model)
+      const savedModel = window.localStorage.getItem(`bag-v1:model:${sessionUser.id}:${next}`)
+      const choices = next === 'agent' ? getAgentModelOptions(modelOptions) : modelOptions
+      setModel(choices.find((option) => option.id === savedModel)?.id ??
+        (next === 'chat' ? (settings.defaultModel || DEFAULT_MODEL) : choices[0]?.id ?? DEFAULT_MODEL))
     }
-
-    try {
-      const response = await fetch(apiUrl('/api/conversations'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          chatId: crypto.randomUUID(),
-          title: 'New chat',
-          model,
-        }),
-      })
-
-      if (!response.ok) {
-        throw new Error('Failed to create a new chat.')
-      }
-
-      const payload = (await response.json()) as { thread?: ConversationThread }
-      const nextId = payload.thread?.id ?? crypto.randomUUID()
-      setChatId(nextId)
-      await syncWorkspace(nextId, [])
-      await loadConversation(nextId)
-    } catch (newChatError) {
-      setError(newChatError instanceof Error ? newChatError.message : 'Failed to create a new chat.')
+    setMode(next)
+    setIsModelMenuOpen(false)
+    setChatId('')
+    setMessages([])
+    setAgentRuns([])
+    setAgentLog('')
+    setAgentFiles([])
+    setCanvasText('')
+    setInput('')
+    setError('')
+    if (sessionUser) window.localStorage.setItem(`bag-v1:mode:${sessionUser.id}`, next)
+    const saved = sessionUser && window.localStorage.getItem(`bag-v1:active-chat:${sessionUser.id}${next === 'agent' ? ':agent' : ''}`)
+    const candidates = threads.filter((thread) => (thread.kind ?? 'chat') === next)
+    const target = candidates.find((thread) => thread.id === saved) ?? candidates[0]
+    if (target) void loadConversation(target.id, next)
+    else {
+      ++conversationRequestRef.current
+      setIsLoadingConversation(false)
+      setChatId('')
+      setMessages([])
+      setAgentRuns([])
+      setAgentLog('')
+      setAgentFiles([])
+      setWorkspace('')
+      setCanvasText('')
+      setInput('')
+      setError('')
     }
   }
+
+  useEffect(() => {
+    if (mode !== 'agent' || !workspace.trim()) {
+      setAgentFiles([])
+      return
+    }
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      void fetch(`http://127.0.0.1:8100/files?workspace=${encodeURIComponent(workspace)}`, { signal: controller.signal })
+        .then((response) => response.ok ? response.json() : null)
+        .then((payload) => { if (!controller.signal.aborted) setAgentFiles(Array.isArray(payload?.entries) ? payload.entries : []) })
+        .catch(() => { if (!controller.signal.aborted) setAgentFiles([]) })
+    }, 400)
+    return () => { window.clearTimeout(timer); controller.abort() }
+  }, [mode, workspace])
 
   useEffect(() => {
     const tauri = (window as unknown as { __TAURI__?: { core?: { invoke?: unknown } } }).__TAURI__
@@ -467,9 +585,43 @@ export default function HomePage() {
 
   useEffect(() => {
     if (!visibleModelOptions.some((option) => option.id === model)) {
-      setModel(visibleModelOptions[0]?.id ?? DEFAULT_MODEL)
+      if (visibleModelOptions[0]) setModel(visibleModelOptions[0].id)
     }
   }, [model, visibleModelOptions])
+
+  useEffect(() => {
+    const compact = window.matchMedia('(max-width: 980px)')
+    const updateSidebar = () => {
+      setIsSidebarOpen(!compact.matches)
+      setIsInspectorOpen(!compact.matches)
+    }
+    updateSidebar()
+    compact.addEventListener('change', updateSidebar)
+    return () => compact.removeEventListener('change', updateSidebar)
+  }, [])
+
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target
+      if (!(target instanceof Element)) return
+      if (!target.closest('.model-picker')) setIsModelMenuOpen(false)
+      if (!target.closest('.composer')) setIsToolMenuOpen(false)
+      if (!target.closest('.menu-popover, .thread-more')) setThreadMenuOpen(false)
+    }
+    const onEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      setThreadMenuOpen(false)
+      setIsSettingsOpen(false)
+      setActiveToolPanel(null)
+      if (window.matchMedia('(max-width: 980px)').matches) setIsSidebarOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onEscape)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onEscape)
+    }
+  }, [])
 
   useEffect(() => {
     if (!isModelMenuOpen && !isToolMenuOpen && !isAuthMenuOpen) {
@@ -514,12 +666,14 @@ export default function HomePage() {
       }
 
       const resolvedUserId = resolvedSessionUser?.id || crypto.randomUUID()
+      const initialMode = resolvedSessionUser && window.localStorage.getItem(`bag-v1:mode:${resolvedUserId}`) === 'agent' ? 'agent' : 'chat'
       const nextChatId = resolvedSessionUser
-        ? window.localStorage.getItem(`bag-v1:active-chat:${resolvedUserId}`) || crypto.randomUUID()
-        : crypto.randomUUID()
+        ? window.localStorage.getItem(`bag-v1:active-chat:${resolvedUserId}${initialMode === 'agent' ? ':agent' : ''}`) || ''
+        : ''
 
       if (!cancelled) {
         setUserId(resolvedUserId)
+        setMode(initialMode)
         setChatId(nextChatId)
         setIsSessionLoading(false)
       }
@@ -550,48 +704,36 @@ export default function HomePage() {
 
           const availableThreads = Array.isArray(payload.threads) ? payload.threads : []
           const availableMemory = Array.isArray(payload.memory) ? payload.memory : []
+          const modeThreads = availableThreads.filter((thread) => (thread.kind ?? 'chat') === initialMode)
           const resolvedThreadId =
-            availableThreads.some((thread) => thread.id === nextChatId)
+            modeThreads.some((thread) => thread.id === nextChatId)
               ? nextChatId
-              : payload.activeChatId || availableThreads[0]?.id || nextChatId
+              : modeThreads[0]?.id || ''
 
           if (!cancelled) {
             setThreads(availableThreads)
             setMemory(availableMemory)
             setChatId(resolvedThreadId)
-            window.localStorage.setItem(`bag-v1:active-chat:${resolvedUserId}`, resolvedThreadId)
+            window.localStorage.setItem(`bag-v1:active-chat:${resolvedUserId}${initialMode === 'agent' ? ':agent' : ''}`, resolvedThreadId)
           }
 
-          if (availableThreads.length === 0) {
-            const createResponse = await fetch(apiUrl('/api/conversations'), {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                chatId: resolvedThreadId,
-                title: 'New chat',
-                model: DEFAULT_MODEL,
-              }),
-            })
-
-            if (createResponse.ok) {
-              const createPayload = (await createResponse.json()) as { thread?: ConversationThread }
-              if (createPayload.thread && !cancelled) {
-                setThreads([createPayload.thread])
-                setChatId(createPayload.thread.id)
-                window.localStorage.setItem(
-                  `bag-v1:active-chat:${resolvedUserId}`,
-                  createPayload.thread.id,
-                )
-              }
+          if (initialMode === 'agent' && resolvedThreadId) {
+            const response = await fetch(apiUrl(`/api/agent/runs?chatId=${encodeURIComponent(resolvedThreadId)}`))
+            if (response.ok && !cancelled) {
+              const payload = await response.json() as { runs: AgentRun[] }
+              const runs = payload.runs ?? []
+              setAgentRuns(runs)
+              setAgentLog(runs.length ? JSON.stringify(runs.at(-1)?.log ?? [], null, 2) : '')
+              setWorkspace(runs.at(-1)?.workspace || modeThreads.find((thread) => thread.id === resolvedThreadId)?.workspace || '')
+              setMessages(runs.flatMap((run) => [
+                { role: 'user' as const, content: run.prompt }, { role: 'assistant' as const, content: run.reply },
+              ]))
             }
           }
-
-          const historyResponse = await fetch(
+          const historyResponse = resolvedThreadId && initialMode === 'chat' ? await fetch(
             apiUrl(`/api/history?chatId=${encodeURIComponent(resolvedThreadId)}`),
-          )
-          if (historyResponse.ok) {
+          ) : null
+          if (historyResponse?.ok) {
             const historyPayload = (await historyResponse.json()) as {
               entries?: Array<{ role: 'user' | 'assistant'; content: string }>
             }
@@ -606,9 +748,9 @@ export default function HomePage() {
 
               setMessages(entries)
               setCanvasText(entries.filter((entry) => entry.role === 'assistant').at(-1)?.content ?? '')
-              await loadSettings()
             }
           }
+          if (!cancelled) await loadSettings(resolvedUserId, initialMode)
         }
       } catch {
         // Ignore workspace errors.
@@ -1121,12 +1263,32 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
 
   const submitChat = async (nextMessage?: string) => {
     const messageText = (nextMessage ?? input).trim()
-    if (!messageText || isSending) {
+    if (!messageText || isSending || isLoadingConversation) {
       return
     }
 
     if (mode === 'agent') {
+      if (!agentModelProvider(model)) {
+        setError('Select a coding model with tool support for Agent mode.')
+        return
+      }
+      let mcpServers: Record<string, unknown> = {}
+      try {
+        if ((useWorkspaceAgents || selectedSkills.length || (useMcp && agentMode === 'build')) && !workspace.trim()) {
+          setError('Choose a workspace before using instructions, skills or MCP tools.')
+          return
+        }
+        if (useMcp && agentMode === 'build') {
+          const parsed = JSON.parse(mcpConfig)
+          if (!parsed || typeof parsed.mcpServers !== 'object' || !parsed.mcpServers || Array.isArray(parsed.mcpServers)) throw new Error('Use a JSON object with an mcpServers object.')
+          mcpServers = parsed.mcpServers
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Invalid MCP configuration.')
+        return
+      }
       const nextMessages: ChatMessage[] = [...messages, { role: 'user', content: messageText }]
+      const agentChatId = chatId || crypto.randomUUID()
       setMessages(nextMessages)
       setInput('')
       setError('')
@@ -1135,20 +1297,43 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
       setAgentStatus('Agent working…')
       const controller = new AbortController()
       agentAbortRef.current = controller
+      const runId = crypto.randomUUID()
+      let polling = true
+      let progressTimer: number | undefined
+      setLiveAgentLog([])
       try {
-        const isOllamaModel = model.startsWith('ollama:')
-        const provider = isOllamaModel || settings.apiProvider === 'ollama'
-          ? 'ollama'
-          : settings.apiProvider === 'openai'
-            ? 'openai'
-            : 'openrouter'
-        const apiKey =
-          provider === 'ollama'
-            ? ''
-            : provider === 'openai'
-              ? settings.apiKeyOpenAI ?? ''
-              : settings.apiKeyOpenRouter ?? ''
-        const agentModel = isOllamaModel ? model.slice('ollama:'.length) : model
+        if (!chatId) {
+          const create = await fetch(apiUrl('/api/conversations'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chatId: agentChatId, title: 'New chat', model, kind: 'agent', workspace }),
+          })
+          if (!create.ok) throw new Error('Could not create agent chat.')
+          setChatId(agentChatId)
+          if (sessionUser) window.localStorage.setItem(`bag-v1:active-chat:${sessionUser.id}:agent`, agentChatId)
+        }
+        const contextResponse = await fetch(apiUrl('/api/agent/context'), {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chatId: agentChatId, prompt: messageText }),
+        })
+        const context = contextResponse.ok ? await contextResponse.json() : { saved: [], past: [] }
+        const provider = agentModelProvider(model)!
+        const apiKey = provider === 'nvidia' ? settings.apiKeyNvidia ?? '' : settings.apiKeyOpenRouter ?? ''
+        const agentModel = model
+        const helperProvider = helperModel ? agentModelProvider(helperModel) : undefined
+        if (swarmEnabled && agentMode === 'build') {
+          progressTimer = window.setInterval(() => {
+            void fetch(`http://127.0.0.1:8100/agent/progress?runId=${runId}`, {signal: controller.signal})
+              .then(r => r.ok ? r.json() : null)
+              .then(p => {
+                if (polling && Array.isArray(p?.log)) {
+                  setLiveAgentLog(p.log)
+                  setAgentLog(JSON.stringify(p.log, null, 1))
+                  const active = p.log.filter((x: {tool: string}) => /^helper-.*\/started$/.test(x.tool)).length
+                  setAgentStatus(active ? `Agent working · ${active} helpers started` : 'Agent working…')
+                }
+              }).catch(() => {})
+          }, 1000)
+        }
         const response = await fetch('http://127.0.0.1:8100/agent/run', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1160,13 +1345,27 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             mode: agentMode,
             prompt: messageText,
             workspace: workspace || undefined,
+            history: messages.slice(-16),
+            context,
+            workspaceOptions: { useAgents: useWorkspaceAgents, skills: selectedSkills },
+            mcpServers,
+            runId,
+            swarm: { enabled: swarmEnabled && Boolean(workspace.trim()), helper: helperModel && helperProvider ? {
+              model: helperModel, provider: helperProvider,
+              apiKey: helperProvider === 'nvidia' ? settings.apiKeyNvidia ?? '' : settings.apiKeyOpenRouter ?? '',
+            } : undefined },
           }),
           signal: controller.signal,
         })
         const payload = await response.json()
-        setAgentLog(JSON.stringify(payload.log ?? [], null, 1))
-        setAgentStatus(payload.status ?? '')
-        setAgentRuns((prev) => [{ prompt: messageText, reply: payload.reply || payload.error || '', log: payload.log ?? [], status: payload.status ?? '' }, ...prev])
+        if (!response.ok) throw new Error(payload.error || 'Agent request failed.')
+        const run: AgentRun = {
+          prompt: messageText, reply: payload.reply || (payload.status === 'iter_limit' ? 'Task reached the iteration limit.' : 'Agent finished.'),
+          log: Array.isArray(payload.log) ? payload.log : [], status: payload.status || 'done', workspace,
+        }
+        setAgentLog(JSON.stringify(run.log, null, 1))
+        setAgentStatus(run.status)
+        setAgentRuns((prev) => [...prev, run])
         if (workspace) {
           try {
             const filesResponse = await fetch(`http://127.0.0.1:8100/files?workspace=${encodeURIComponent(workspace)}`)
@@ -1174,13 +1373,33 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             setAgentFiles(Array.isArray(filesPayload.entries) ? filesPayload.entries : [])
           } catch {}
         }
-        const reply = payload.reply || payload.error || 'Agent finished.'
+        const reply = run.reply
         setMessages([...nextMessages, { role: 'assistant', content: reply }])
         setCanvasText(reply)
-      } catch {
-        setError('Agent service unreachable on 127.0.0.1:8100 — desktop app only (start BagV1.Agent).')
-        setMessages([...nextMessages, { role: 'assistant', content: 'Agent service unreachable. Open Bag-v1 Desktop and enable Agent mode there, or start the local agent service.' }])
+        try {
+          const saved = await fetch(apiUrl('/api/agent/runs'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chatId: agentChatId, model, run }),
+          })
+          if (!saved.ok) throw new Error('Save failed')
+          void syncWorkspace(agentChatId)
+        } catch {
+          setError('Agent finished, but its history could not be saved.')
+        }
+      } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') {
+          setAgentStatus('Stopped waiting')
+          setAgentRuns((prev) => [...prev, { prompt: messageText, reply: 'Stopped waiting. The local task may still be running.', log: [], status: 'waiting stopped', workspace }])
+          return
+        }
+        setAgentStatus('Unavailable')
+        const message = error instanceof Error ? error.message : 'Agent service unavailable.'
+        setError(message === 'Failed to fetch' ? 'Could not reach the local Agent service.' : message)
+        setMessages(nextMessages)
       } finally {
+        polling = false
+        if (progressTimer !== undefined) window.clearInterval(progressTimer)
+        setLiveAgentLog([])
         setIsSending(false)
         setIsThinking(false)
       }
@@ -1188,9 +1407,6 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     }
 
     const activeChatId = chatId || crypto.randomUUID()
-    if (!chatId) {
-      setChatId(activeChatId)
-    }
 
     const outboundAttachments = attachments
     const nextMessages: ChatMessage[] = [...messages, { role: 'user', content: messageText }]
@@ -1201,6 +1417,16 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     setIsThinking(true)
 
     try {
+      if (!chatId) {
+        const createResponse = await fetch(apiUrl('/api/conversations'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chatId: activeChatId, title: 'New chat', model }),
+        })
+        if (!createResponse.ok) throw new Error('Could not create this chat. Please try again.')
+        setChatId(activeChatId)
+        if (sessionUser) window.localStorage.setItem(`bag-v1:active-chat:${sessionUser.id}`, activeChatId)
+      }
       const response = await fetch(apiUrl('/api/chat'), {
         method: 'POST',
         headers: {
@@ -1411,7 +1637,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
   }
 
   const downloadTextFile = () => {
-    const baseName = normalizeFilename(canvasText.split('\n')[0] ?? 'bag-v1')
+    const baseName = normalizeFilename(canvasText.split('\n')[0] ?? 'bag-v2')
     downloadBlob(canvasText || '', `${baseName}.txt`, 'text/plain;charset=utf-8')
   }
 
@@ -1434,7 +1660,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
       cursorY += 18
     }
 
-    const baseName = normalizeFilename(canvasText.split('\n')[0] ?? 'bag-v1')
+    const baseName = normalizeFilename(canvasText.split('\n')[0] ?? 'bag-v2')
     pdf.save(`${baseName}.pdf`)
   }
 
@@ -1452,7 +1678,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     })
 
     const blob = await Packer.toBlob(doc)
-    const baseName = normalizeFilename(canvasText.split('\n')[0] ?? 'bag-v1')
+    const baseName = normalizeFilename(canvasText.split('\n')[0] ?? 'bag-v2')
     saveBlob(blob, `${baseName}.docx`)
   }
 
@@ -1460,8 +1686,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
      Settings
      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
 
-  const loadSettings = async () => {
-    if (!sessionUser?.id) return
+  const loadSettings = async (userIdForModels?: string, initialMode: 'chat' | 'agent' = 'chat') => {
     try {
       const response = await fetch(apiUrl('/api/settings'))
       if (response.ok) {
@@ -1472,8 +1697,14 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         if (payload.settings?.webSearchDefault !== undefined) {
           setWebSearchEnabled(payload.settings.webSearchDefault === 'true')
         }
-        if (payload.settings?.defaultModel) {
-          setModel(payload.settings.defaultModel)
+        const savedModel = userIdForModels
+          ? window.localStorage.getItem(`bag-v1:model:${userIdForModels}:${initialMode}`)
+          : null
+        if (initialMode === 'agent') {
+          const choices = getAgentModelOptions([...getModelOptions(), ...ollamaModelOptions])
+          setModel(choices.find((option) => option.id === savedModel)?.id ?? choices[0]?.id ?? DEFAULT_MODEL)
+        } else {
+          setModel(savedModel || payload.settings?.defaultModel || DEFAULT_MODEL)
         }
       }
     } catch {
@@ -1489,11 +1720,11 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ settings: { [key]: value } }),
       })
-      if (response.ok) {
-        setSettings((prev) => ({ ...prev, [key]: value }))
-      }
+      if (!response.ok) throw new Error('Save failed')
+      setSettings((prev) => ({ ...prev, [key]: value }))
+      setSettingsNotice('')
     } catch {
-      // Ignore
+      setSettingsNotice('Could not save settings. Please try again.')
     }
   }
 
@@ -1516,8 +1747,8 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
 
   const openThreadMenu = (threadId: string, x: number, y: number) => {
     setThreadMenuThreadId(threadId)
-    setThreadMenuX(x)
-    setThreadMenuY(y)
+    setThreadMenuX(Math.max(8, Math.min(x, window.innerWidth - 184)))
+    setThreadMenuY(Math.max(8, Math.min(y, window.innerHeight - 132)))
     setThreadMenuOpen(true)
   }
 
@@ -1540,7 +1771,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     if (result.ok && result.threadId) {
       closeThreadMenu()
       await syncWorkspace(result.threadId)
-      await loadConversation(result.threadId)
+      await loadConversation(result.threadId, mode)
     } else {
       setError(result.error || 'Failed to duplicate chat.')
     }
@@ -1551,11 +1782,22 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     const result = await deleteThread(sessionUser!.id, threadMenuThreadId)
     if (result.ok) {
       closeThreadMenu()
-      void syncWorkspace()
-      // If the deleted thread was active, start a new one
       if (threadMenuThreadId === chatId) {
-        await startNewConversation()
+        ++conversationRequestRef.current
+        setIsLoadingConversation(false)
+        setMessages([])
+        setInput('')
+        setCanvasText('')
+        setActiveToolPanel(null)
+        setFeedbackSent(new Set())
+        const nextThread = threads.find((thread) => thread.id !== threadMenuThreadId && (thread.kind ?? 'chat') === mode)
+        if (nextThread) {
+          await loadConversation(nextThread.id)
+        } else {
+          await startNewConversation()
+        }
       }
+      await syncWorkspace(undefined, undefined, true)
     } else {
       setError(result.error || 'Failed to delete chat.')
     }
@@ -1584,7 +1826,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         pdf.setFontSize(12)
         let cursorY = margin
 
-        pdf.text(`Bag-v1 Conversation Export`, margin, cursorY)
+        pdf.text(`Bag-v2 Conversation Export`, margin, cursorY)
         cursorY += 24
         pdf.text(`Chat ID: ${chatId}`, margin, cursorY)
         cursorY += 16
@@ -1596,7 +1838,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             pdf.addPage()
             cursorY = margin
           }
-          const roleLabel = msg.role === 'user' ? 'You' : 'Bag-v1'
+          const roleLabel = msg.role === 'user' ? 'You' : 'Bag-v2'
           pdf.text(`${roleLabel} ${msg.model ? `(model: ${msg.model})` : ''}`, margin, cursorY)
           cursorY += 14
           const lines = pdf.splitTextToSize(msg.content, width)
@@ -1611,13 +1853,13 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
           cursorY += 14
         }
 
-        pdf.save(`bag-v1-export-${chatId}.pdf`)
+        pdf.save(`bag-v2-export-${chatId}.pdf`)
       } else {
         const blob = await response.blob()
         const url = URL.createObjectURL(blob)
         const anchor = document.createElement('a')
         anchor.href = url
-        anchor.download = `bag-v1-export-${chatId}.${format === 'json' ? 'json' : 'md'}`
+        anchor.download = `bag-v2-export-${chatId}.${format === 'json' ? 'json' : 'md'}`
         anchor.click()
         URL.revokeObjectURL(url)
       }
@@ -1672,9 +1914,9 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     return (
       <main className="boot-screen">
         <div className="boot-card">
-          <Image src="/Bag-v1.png" alt="Bag-v1" width={40} height={40} priority />
+          <Image src="/Bag-v2.png" alt="Bag-v2" width={40} height={40} priority />
           <LoaderCircle className="spin" size={17} />
-          <span>Loading Bag-v1…</span>
+          <span>Loading Bag-v2…</span>
         </div>
       </main>
     )
@@ -1686,8 +1928,8 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         <div className="auth-glow" aria-hidden="true" />
         <section className="auth-card">
           <div className="auth-brand">
-            <Image src="/Bag-v1.png" alt="Bag-v1" width={64} height={64} priority />
-            <h1>Bag-v1</h1>
+            <Image src="/Bag-v2.png" alt="Bag-v2" width={64} height={64} priority />
+            <h1>Bag-v2</h1>
             <p>One workspace for chat and local agents.</p>
           </div>
           <div className="auth-tabs" role="tablist" aria-label="Authentication">
@@ -1761,13 +2003,14 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
 
   return (
     <main className={`app ${isSidebarOpen ? 'sidebar-open' : 'sidebar-collapsed'}`} data-theme={settings.theme ?? 'dark'}>
+      {isSidebarOpen && <button className="sidebar-backdrop" type="button" aria-label="Close sidebar" onClick={() => setIsSidebarOpen(false)} />}
       <aside className="sidebar" aria-label="Conversation sidebar">
         <div className="sidebar-top">
           <div className="brand-row">
             <div className="brand-logo" aria-hidden="true">
-              <Image src="/Bag-v1.png" alt="" width={30} height={30} priority />
+              <Image src="/Bag-v2.png" alt="" width={30} height={30} priority />
             </div>
-            <span className="brand-name">BAG-V1</span>
+            <span className="brand-name">BAG-V2</span>
 
             <button
               className="icon-btn"
@@ -1778,7 +2021,10 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
               <Menu size={16} />
             </button>
           </div>
-          <button className="new-chat-btn" type="button" onClick={() => void startNewConversation()}>
+            <button className="new-chat-btn" type="button" disabled={isSending} onClick={() => {
+            void startNewConversation()
+            if (window.matchMedia("(max-width: 980px)").matches) setIsSidebarOpen(false)
+          }}>
             <Plus size={16} /> New chat
           </button>
         </div>
@@ -1791,19 +2037,30 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
 
         <div className="sidebar-scroll">
           <div className="sidebar-label">History</div>
+          <label className="history-search">
+            <Search size={15} aria-hidden="true" />
+            <input value={historySearch} onChange={(event) => setHistorySearch(event.target.value)} placeholder="Search chats" aria-label="Search chats" maxLength={120} />
+          </label>
           {isWorkspaceLoading ? (
             <div className="sidebar-empty">Loading conversations…</div>
-          ) : threads.length === 0 ? (
-            <div className="sidebar-empty">No chats yet. Start a new one.</div>
+          ) : historySearch.trim() && searchStatus ? (
+            <div className="sidebar-empty" role="status">{searchStatus}</div>
+          ) : (historySearch.trim() ? searchResults : threads).filter((thread) => (thread.kind ?? 'chat') === mode).length === 0 ? (
+            <div className="sidebar-empty">{historySearch.trim() ? 'No matching chats.' : 'No chats yet. Start a new one.'}</div>
           ) : (
-            threads.map((thread) => {
+            (historySearch.trim() ? searchResults : threads).filter((thread) => (thread.kind ?? 'chat') === mode).map((thread) => {
               const active = thread.id === chatId
               return (
                 <div key={thread.id} className={`thread-row${active ? ' active' : ''}`}>
                   <button
                     type="button"
                     className="thread-link"
-                    onClick={() => void loadConversation(thread.id)}
+                    disabled={isSending}
+                    onClick={() => {
+                      void loadConversation(thread.id)
+                      setHistorySearch('')
+                      if (window.matchMedia("(max-width: 980px)").matches) setIsSidebarOpen(false)
+                    }}
                   >
                     <span className="thread-title">{thread.title}</span>
                     <span className="thread-preview">{thread.lastMessagePreview || 'No messages yet'}</span>
@@ -1813,7 +2070,8 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                     className="thread-more"
                     onClick={(event) => {
                       event.stopPropagation()
-                      openThreadMenu(thread.id, event.clientX, event.clientY)
+                      const rect = event.currentTarget.getBoundingClientRect()
+                      openThreadMenu(thread.id, rect.right - 176, rect.bottom + 4)
                     }}
                     aria-label="Thread options"
                   >
@@ -1824,17 +2082,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             })
           )}
 
-          <div className="sidebar-label">Memory</div>
-          {memory.length === 0 ? (
-            <div className="sidebar-empty">No saved notes yet.</div>
-          ) : (
-            memory.map((item) => (
-              <div key={item.id} className="memory-note">
-                <strong>{item.text}</strong>
-                <small>{new Date(item.createdAt).toLocaleDateString()}</small>
-              </div>
-            ))
-          )}
+          <a className="sidebar-memory-link" href="/memory"><Brain size={14} /> Manage memories ({memory.length})</a>
         </div>
 
         <div className="sidebar-foot">
@@ -1889,7 +2137,8 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
               role="tab"
               aria-selected={mode === 'chat'}
               className={mode === 'chat' ? 'on' : ''}
-              onClick={() => setMode('chat')}
+              disabled={isSending}
+              onClick={() => switchMode('chat')}
             >
               <MessageSquare size={14} /> Chat
             </button>
@@ -1898,7 +2147,8 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
               role="tab"
               aria-selected={mode === 'agent'}
               className={mode === 'agent' ? 'on agent' : ''}
-              onClick={() => setMode('agent')}
+              disabled={isSending}
+              onClick={() => switchMode('agent')}
             >
               <Bot size={14} /> Agent
             </button>
@@ -1915,7 +2165,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
               aria-haspopup="menu"
             >
               <span className="model-trigger-copy">
-                <small>Model</small>
+                <small>{mode === 'agent' ? 'Agent model' : 'Chat model'}</small>
                 <strong>{currentModel.label}</strong>
               </span>
               <ChevronDown size={14} />
@@ -1923,6 +2173,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
 
             {isModelMenuOpen ? (
               <div className="model-popover" role="menu">
+                {mode === 'agent' && !visibleModelOptions.length ? <p className="helper">Sign in to choose an Agent model.</p> : null}
                 {groupedModelOptions.map((group) => (
                   <div key={group.category}>
                     <span className="model-group-label">{group.category}</span>
@@ -1935,6 +2186,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                           className={`model-item${active ? ' active' : ''}`}
                           onClick={() => {
                             setModel(option.id)
+                            if (sessionUser) window.localStorage.setItem(`bag-v1:model:${sessionUser.id}:${mode}`, option.id)
                             setIsModelMenuOpen(false)
                           }}
                           role="menuitemradio"
@@ -1961,11 +2213,11 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
               {messages.length === 0 ? (
                 <div className="hero">
                   <div className="hero-mark" aria-hidden="true">
-                    <Image src="/Bag-v1.png" alt="" width={54} height={54} priority />
+                    <Image src="/Bag-v2.png" alt="" width={54} height={54} priority />
                   </div>
                   <h2>What are we building?</h2>
                   <p>
-                    Ask anything, drop in a file, or switch to Agent to let Bag-v1 work inside a folder on this
+                    Ask anything, drop in a file, or switch to Agent to let Bag-v2 work inside a folder on this
                     machine.
                   </p>
                   <div className="hero-prompts">
@@ -1986,14 +2238,11 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
 
               {messages.map((message, index) => {
                 const isAssistant = message.role === 'assistant'
-                const displayContent = isAssistant
-                  ? formatAssistantDisplayText(message.content)
-                  : message.content
 
                 return (
                   <article key={`${message.role}-${index}`} className={`message ${message.role}`}>
                     <div className="message-meta">{message.role === 'user' ? 'You' : APP_NAME}</div>
-                    <div className="bubble">{displayContent}</div>
+                    <div className="bubble">{isAssistant ? <AssistantMessage text={message.content} /> : message.content}</div>
                     <div className="message-actions">
                       <button
                         type="button"
@@ -2040,7 +2289,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             </div>
           </div>
         ) : (
-          <div className="agent-stage">
+          <div className={`agent-stage${isInspectorOpen ? '' : ' inspector-closed'}`}>
             <div className="agent-timeline">
               <div className="pane-title">Tasks</div>
               {agentRuns.length === 0 ? (
@@ -2073,10 +2322,20 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                   </article>
                 ))
               )}
+              {isSending && liveAgentLog.length > 0 && <article className="agent-run">
+                <div className="pane-title">Live agent activity</div>
+                <div className="agent-run-tools">{liveAgentLog.slice(-12).map((call, i) =>
+                  <div key={i} className="agent-tool"><span className="agent-tool-name">{call.tool}</span>
+                    <span className="agent-tool-args">{String(call.args.task || call.args.path || '')}</span></div>)}</div>
+              </article>}
               <div ref={messagesEndRef} />
             </div>
 
             <aside className="agent-inspector">
+              <button className="inspector-toggle" type="button" aria-expanded={isInspectorOpen} onClick={() => setIsInspectorOpen(!isInspectorOpen)}>
+                Workspace files &amp; log <ChevronDown size={15} />
+              </button>
+              {isInspectorOpen && <div className="inspector-content">
               <div className="pane-title">Workspace files</div>
               {agentFiles.length === 0 ? (
                 <p className="helper">Run a task to list files here.</p>
@@ -2094,9 +2353,10 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                 </ul>
               )}
               <div className="pane-title" style={{ marginTop: 10 }}>
-                Raw log
+                Tool call details
               </div>
               <pre className="raw-log">{agentLog || '—'}</pre>
+              </div>}
             </aside>
           </div>
         )}
@@ -2153,11 +2413,54 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                   disabled={!isSending}
                   onClick={() => agentAbortRef.current?.abort()}
                 >
-                  <Square size={12} /> Stop
+                  <Square size={12} /> Stop waiting
                 </button>
               </div>
             ) : null}
 
+            {mode === 'agent' && (
+                <details className="agent-extensions">
+                  <summary>Agent instructions, skills &amp; MCP tools</summary>
+                  <label><input type="checkbox" checked={useWorkspaceAgents} onChange={e => setUseWorkspaceAgents(e.target.checked)} /> Use workspace AGENTS.md</label>
+                  <button type="button" className="button button-ghost" disabled={!workspace.trim()} onClick={async () => {
+                    try {
+                      const response = await fetch('http://127.0.0.1:8100/agent/resources', {
+                        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({workspace})
+                      })
+                      const data = await response.json()
+                      if (!response.ok) throw new Error(data.error || 'Could not load workspace instructions.')
+                      setAgentResources(data)
+                      setExtensionNotice('Workspace instructions refreshed.')
+                    } catch (e) { setExtensionNotice(e instanceof Error ? e.message : 'Could not load workspace instructions.') }
+                  }}>Find workspace skills</button>
+                  {agentResources && <div>
+                    <p>{agentResources.agents ? 'AGENTS.md found.' : 'No root AGENTS.md found.'}</p>
+                    {agentResources.skills.map(path => <label key={path}>
+                      <input type="checkbox" checked={selectedSkills.includes(path)} onChange={e =>
+                        setSelectedSkills(prev => e.target.checked ? [...prev, path] : prev.filter(p => p !== path))} /> {path}
+                    </label>)}
+                    {!agentResources.skills.length && <p>No workspace skills found.</p>}
+                  </div>}
+                  <p>Skills are read from .agents/skills, .codex/skills or skills. Selected instructions apply to the next task.</p>
+                  <label><input type="checkbox" checked={useMcp} onChange={e => setUseMcp(e.target.checked)} /> Enable local MCP servers for Build</label>
+                  {useMcp && <>
+                    <p>Paste an MCP configuration with mcpServers, command and args. Servers run on this computer for each task. Configuration stays in this window.</p>
+                    <textarea aria-label="MCP server configuration" value={mcpConfig} onChange={e => setMcpConfig(e.target.value)} spellCheck={false} rows={5} />
+                  </>}
+
+                  <label><input type="checkbox" checked={swarmEnabled} onChange={e => setSwarmEnabled(e.target.checked)} /> Allow helper agents in Build</label>
+                  {swarmEnabled && <>
+                    <label>Helper model
+                      <select value={helperModel} onChange={e => setHelperModel(e.target.value)}>
+                        <option value="">Same as lead model</option>
+                        {getAgentModelOptions(modelOptions).map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
+                      </select>
+                    </label>
+                    <p>Choose a workspace to enable delegation. The lead can delegate up to six tasks, with three helpers running at once. Helpers can edit only their assigned files. Extra model calls may incur charges.</p>
+                  </>}
+                  {extensionNotice && <p role="status">{extensionNotice}</p>}
+                </details>
+            )}
             <form className="composer" onSubmit={handleSubmit}>
               <input ref={fileInputRef} type="file" className="sr-only" multiple onChange={handleAttachmentPick} />
 
@@ -2234,7 +2537,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
                 onKeyDown={handleComposerKeyDown}
-                placeholder={mode === 'agent' ? 'Describe what to build in the workspace…' : 'Ask Bag-v1 anything…'}
+                placeholder={mode === 'agent' ? 'Describe what to build in the workspace…' : 'Ask Bag-v2 anything…'}
                 rows={2}
               />
 
@@ -2307,7 +2610,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                 <button
                   className="send-btn"
                   type="submit"
-                  disabled={isSending || input.trim().length === 0}
+                  disabled={isSending || isLoadingConversation || input.trim().length === 0}
                   aria-label="Send"
                   title="Send"
                 >
@@ -2459,7 +2762,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
 
       {isSettingsOpen ? (
         <div className="settings-dialog" onClick={() => setIsSettingsOpen(false)}>
-          <div className="settings-card" onClick={(event) => event.stopPropagation()}>
+          <div className="settings-card" role="dialog" aria-modal="true" aria-label="Settings" onClick={(event) => event.stopPropagation()}>
             <div className="settings-head">
               <h2>Settings</h2>
               <button
@@ -2473,6 +2776,31 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             </div>
 
             <div className="settings-body">
+              {settingsNotice && <p className="error-message" role="alert">{settingsNotice}</p>}
+              <div className="settings-section">
+                <div className="settings-section-title">Personalization</div>
+                <p className="helper">Saved memories can personalize future chats. Manage or remove them on the Memory page.</p>
+                <div className="settings-row">
+                  <span className="settings-label">Use and save memories</span>
+                  <button type="button" role="switch" aria-label="Use and save memories" aria-checked={settings.memoryEnabled !== 'false'}
+                    className={`settings-toggle${settings.memoryEnabled !== 'false' ? ' active' : ''}`}
+                    onClick={() => void saveSetting('memoryEnabled', settings.memoryEnabled === 'false' ? 'true' : 'false')}>
+                    <span className="settings-toggle-thumb" />
+                  </button>
+                </div>
+                <div className="settings-row">
+                  <span className="settings-label">Reference past chats</span>
+                  <button type="button" role="switch" aria-label="Reference past chats" aria-checked={settings.referenceChatHistory === 'true'}
+                    disabled={settings.memoryEnabled === 'false'}
+                    className={`settings-toggle${settings.referenceChatHistory === 'true' ? ' active' : ''}`}
+                    onClick={() => void saveSetting('referenceChatHistory', settings.referenceChatHistory === 'true' ? 'false' : 'true')}>
+                    <span className="settings-toggle-thumb" />
+                  </button>
+                </div>
+                <p className="helper">When enabled, relevant messages from recent chats may be used in new replies.</p>
+                <a className="sidebar-memory-link" href="/memory"><Brain size={14} /> Manage saved memories</a>
+              </div>
+
               <div className="settings-section">
                 <div className="settings-section-title">Display</div>
                 <div className="settings-row">
@@ -2499,7 +2827,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                     value={settings.defaultModel ?? DEFAULT_MODEL}
                     onChange={(event) => {
                       void saveSetting('defaultModel', event.target.value)
-                      setModel(event.target.value)
+                      if (mode === 'chat') setModel(event.target.value)
                     }}
                   >
                     {modelOptions.map((option) => (
@@ -2511,7 +2839,9 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                 </div>
                 <div className="settings-row">
                   <span className="settings-label">Web search by default</span>
-                  <div
+                  <button
+                    type="button"
+                    aria-label="Web search by default"
                     className={`settings-toggle${settings.webSearchDefault === 'true' ? ' active' : ''}`}
                     onClick={() => {
                       const next = settings.webSearchDefault !== 'true'
@@ -2521,8 +2851,8 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                     role="switch"
                     aria-checked={settings.webSearchDefault === 'true'}
                   >
-                    <div className="settings-toggle-thumb" />
-                  </div>
+                    <span className="settings-toggle-thumb" />
+                  </button>
                 </div>
               </div>
 
@@ -2739,14 +3069,14 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                         const r = await fetch('http://127.0.0.1:8100/update/check')
                         const d = await r.json()
                         if (d.updateAvailable) {
-                          setError(`Update available: v${d.latest} (you have v${d.current}). Download: ${d.url}`)
+                          setSettingsNotice(`Update available: v${d.latest} (you have v${d.current}). Download: ${d.url}`)
                         } else if (d.latest) {
-                          setError(`You're on the latest version (v${d.current}).`)
+                          setSettingsNotice(`You're on the latest version (v${d.current}).`)
                         } else {
-                          setError(d.error || 'Update check failed.')
+                          setSettingsNotice(d.error || 'Update check failed.')
                         }
                       } catch {
-                        setError('Update check needs the local Agent service — use the desktop app, or check GitHub releases.')
+                        setSettingsNotice('Update check needs the local Agent service — use the desktop app, or check GitHub releases.')
                       }
                     }}
                   >

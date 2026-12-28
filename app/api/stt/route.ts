@@ -152,7 +152,7 @@ async function transcribeWithOpenRouter(model: string, wav: ArrayBuffer) {
   }
 
   const siteUrl = process.env.SITE_URL ?? process.env.APP_URL ?? 'http://localhost:3000'
-  const appName = process.env.APP_NAME ?? 'Bag-v1'
+  const appName = process.env.APP_NAME ?? 'Bag-v2'
 
   const response = await fetch(OPENROUTER_TRANSCRIPTIONS_URL, {
     method: 'POST',

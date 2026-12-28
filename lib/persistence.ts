@@ -1,5 +1,6 @@
 import { neon } from '@neondatabase/serverless'
 import { DEFAULT_MODEL } from '@/lib/models'
+import { relevantHistory } from '@/lib/memory-context'
 
 export type ChatRole = 'user' | 'assistant'
 
@@ -20,6 +21,16 @@ export type ConversationThread = {
   lastMessageAt: string | null
   lastMessagePreview: string | null
   lastModel: string | null
+  kind: 'chat' | 'agent'
+  workspace: string
+}
+
+export type AgentRun = {
+  prompt: string
+  reply: string
+  log: Array<{ tool: string; args: Record<string, unknown> }>
+  status: string
+  workspace: string
 }
 
 export type MemoryItem = {
@@ -84,39 +95,6 @@ export function normalizeTitle(input: string) {
   return title.length > 42 ? `${title.slice(0, 39)}...` : title
 }
 
-function deriveMemoryNote(userMessage: string, assistantMessage: string) {
-  const user = userMessage.trim()
-  const assistant = assistantMessage.trim()
-
-  if (!user) {
-    return ''
-  }
-
-  const lower = user.toLowerCase()
-
-  if (lower.includes('my name is')) {
-    return `User identity: ${normalizeTitle(user)}`
-  }
-
-  if (lower.includes('call me')) {
-    return `Preferred name: ${normalizeTitle(user)}`
-  }
-
-  if (lower.includes('i prefer') || lower.includes('i like') || lower.includes('i want')) {
-    return `Preference: ${normalizeTitle(user)}`
-  }
-
-  if (lower.includes('remember') || lower.includes('keep in mind')) {
-    return `Remember: ${normalizeTitle(user)}`
-  }
-
-  if (assistant) {
-    return `Discussed ${normalizeTitle(user)}`
-  }
-
-  return normalizeTitle(user)
-}
-
 type ThreadRow = {
   id: string
   user_id: string
@@ -127,6 +105,8 @@ type ThreadRow = {
   last_message_at: Date | null
   last_message_preview: string | null
   last_model: string | null
+  kind?: 'chat' | 'agent'
+  workspace?: string | null
 }
 
 function threadFromRow(row: ThreadRow): ConversationThread {
@@ -139,6 +119,8 @@ function threadFromRow(row: ThreadRow): ConversationThread {
     lastMessageAt: row.last_message_at ? row.last_message_at.toISOString() : null,
     lastMessagePreview: row.last_message_preview,
     lastModel: row.last_model,
+    kind: row.kind === 'agent' ? 'agent' : 'chat',
+    workspace: row.workspace ?? '',
   }
 }
 
@@ -159,8 +141,9 @@ async function setActiveThread(sql: QueryFn, userId: string, chatId: string) {
   `
 }
 
-export async function listConversations(userId: string) {
+export async function listConversations(userId: string, search = '') {
   try {
+    await ensureExtendedTables()
     const sql = await getSql()
     if (!sql) {
       return { storageAvailable: false, threads: [] as ConversationThread[], activeChatId: '' }
@@ -169,15 +152,20 @@ export async function listConversations(userId: string) {
     const [threadRows, metaRows] = await Promise.all([
       sql<ThreadRow[]>`
         SELECT id, user_id, title, created_at, updated_at, message_count,
-               last_message_at, last_message_preview, last_model
+               last_message_at, last_message_preview, last_model, kind, workspace
         FROM bag_threads
-        WHERE user_id = ${userId}
+        WHERE user_id = ${userId} AND deleted_at IS NULL
+          AND (${search} = '' OR strpos(lower(title), lower(${search})) > 0 OR EXISTS (
+            SELECT 1 FROM bag_messages m
+            WHERE m.thread_id = bag_threads.id AND m.user_id = ${userId}
+              AND strpos(lower(m.content), lower(${search})) > 0
+          ))
         ORDER BY updated_at DESC
       `,
       sql<{ active_thread_id: string | null }[]>`
-        SELECT active_thread_id
-        FROM bag_user_meta
-        WHERE user_id = ${userId}
+        SELECT m.active_thread_id
+        FROM bag_user_meta m JOIN bag_threads t ON t.id = m.active_thread_id AND t.user_id = m.user_id
+        WHERE m.user_id = ${userId} AND t.deleted_at IS NULL
       `,
     ])
 
@@ -195,8 +183,11 @@ export async function createConversationThread(
   chatId: string,
   title: string,
   model: string = DEFAULT_MODEL,
+  kind: 'chat' | 'agent' = 'chat',
+  workspace = '',
 ) {
   try {
+    if (!await ensureExtendedTables()) return { storageAvailable: false }
     const sql = await getSql()
     if (!sql) {
       return { storageAvailable: false }
@@ -212,16 +203,18 @@ export async function createConversationThread(
       lastMessageAt: null,
       lastMessagePreview: null,
       lastModel: model,
+      kind,
+      workspace,
     }
 
     await sql`
       INSERT INTO bag_threads (
         id, user_id, title, created_at, updated_at,
-        message_count, last_message_at, last_message_preview, last_model
+        message_count, last_message_at, last_message_preview, last_model, kind, workspace
       )
       VALUES (
         ${chatId}, ${userId}, ${title}, ${now}, ${now},
-        0, NULL, NULL, ${model}
+        0, NULL, NULL, ${model}, ${kind}, ${workspace}
       )
       ON CONFLICT (id) DO NOTHING
     `
@@ -230,7 +223,7 @@ export async function createConversationThread(
 
     const saved = await sql<ThreadRow[]>`
       SELECT id, user_id, title, created_at, updated_at,
-             message_count, last_message_at, last_message_preview, last_model
+             message_count, last_message_at, last_message_preview, last_model, kind, workspace
       FROM bag_threads
       WHERE id = ${chatId}
     `
@@ -243,14 +236,6 @@ export async function createConversationThread(
   } catch {
     return { storageAvailable: false }
   }
-}
-
-function trimThreads(threads: ConversationThread[]) {
-  return threads.sort((left, right) => {
-    const leftTime = Date.parse(left.updatedAt)
-    const rightTime = Date.parse(right.updatedAt)
-    return rightTime - leftTime
-  })
 }
 
 export async function appendConversationEntry(userId: string, chatId: string, entry: ChatEntry) {
@@ -325,18 +310,6 @@ export async function appendConversationEntry(userId: string, chatId: string, en
     `
     await ensureUser(sql, userId)
     await setActiveThread(sql, userId, chatId)
-
-    if (entry.role === 'assistant') {
-      const memoryText = deriveMemoryNote(firstText, entry.content)
-      if (memoryText) {
-        await appendMemoryNote(userId, {
-          id: crypto.randomUUID(),
-          text: memoryText,
-          createdAt: timestamp,
-          sourceChatId: chatId,
-        })
-      }
-    }
 
     return { storageAvailable: true }
   } catch {
@@ -456,6 +429,62 @@ export async function getUserMemory(userId: string) {
     return { storageAvailable: true, items }
   } catch {
     return { storageAvailable: false, items: [] as MemoryItem[] }
+  }
+}
+
+export async function getRelevantChatHistory(userId: string, chatId: string, query: string) {
+  try {
+    const sql = await getSql()
+    if (!sql) return []
+    await ensureExtendedTables()
+    const rows = await sql<{ content: string }[]>`
+      SELECT m.content FROM bag_messages m
+      JOIN bag_threads t ON t.id = m.thread_id AND t.user_id = m.user_id
+      WHERE m.user_id = ${userId} AND m.thread_id <> ${chatId}
+        AND m.role = 'user' AND t.deleted_at IS NULL
+      ORDER BY m.id DESC LIMIT 200
+    `
+    return relevantHistory(query, rows)
+  } catch {
+    return []
+  }
+}
+
+export async function getAgentRuns(userId: string, chatId: string): Promise<AgentRun[] | null> {
+  try {
+    if (!await ensureExtendedTables()) return null
+    const sql = await getSql()
+    if (!sql) return null
+    const threads = await sql<{ id: string }[]>`
+      SELECT id FROM bag_threads WHERE id = ${chatId} AND user_id = ${userId}
+        AND kind = 'agent' AND deleted_at IS NULL
+    `
+    if (!threads.length) return null
+    const rows = await sql<{ run: AgentRun }[]>`
+      SELECT run FROM bag_agent_runs WHERE thread_id = ${chatId} AND user_id = ${userId} ORDER BY id
+    `
+    return rows.map((row) => row.run)
+  } catch {
+    return null
+  }
+}
+
+export async function saveAgentRun(userId: string, chatId: string, run: AgentRun, model: string) {
+  try {
+    const existing = await getAgentRuns(userId, chatId)
+    const sql = await getSql()
+    if (!sql || !existing) return false
+    await sql`
+      INSERT INTO bag_agent_runs (thread_id, user_id, run)
+      VALUES (${chatId}, ${userId}, ${JSON.stringify(run)}::jsonb)
+    `
+    const timestamp = new Date().toISOString()
+    const user = await appendConversationEntry(userId, chatId, { role: 'user', content: run.prompt, model, timestamp })
+    const assistant = await appendConversationEntry(userId, chatId, { role: 'assistant', content: run.reply, model, timestamp })
+    await sql`UPDATE bag_threads SET workspace = ${run.workspace} WHERE id = ${chatId} AND user_id = ${userId}`
+    return user.storageAvailable && assistant.storageAvailable
+  } catch {
+    return false
   }
 }
 
@@ -650,7 +679,19 @@ async function _getSql(): Promise<QueryFn | null> {
   }
 }
 
-export async function ensureExtendedTables(): Promise<boolean> {
+let schemaReady: Promise<boolean> | null = null
+
+export function ensureExtendedTables(): Promise<boolean> {
+  if (!schemaReady) {
+    schemaReady = initializeExtendedTables().then((ready) => {
+      if (!ready) schemaReady = null
+      return ready
+    })
+  }
+  return schemaReady
+}
+
+async function initializeExtendedTables(): Promise<boolean> {
   const sql = await _getSql()
   if (!sql) return false
 
@@ -658,6 +699,18 @@ export async function ensureExtendedTables(): Promise<boolean> {
     await sql`
       ALTER TABLE bag_threads ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ
     `
+    await sql`ALTER TABLE bag_threads ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'chat'`
+    await sql`ALTER TABLE bag_threads ADD COLUMN IF NOT EXISTS workspace TEXT NOT NULL DEFAULT ''`
+    await sql`
+      CREATE TABLE IF NOT EXISTS bag_agent_runs (
+        id BIGSERIAL PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        run JSONB NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `
+    await sql`CREATE INDEX IF NOT EXISTS idx_bag_agent_runs_thread ON bag_agent_runs(user_id, thread_id, id)`
     await sql`
       ALTER TABLE bag_users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT false
     `
@@ -883,7 +936,7 @@ export async function duplicateThread(
   try {
     const source = await sql<ThreadRow[]>`
       SELECT id, user_id, title, created_at, updated_at, message_count,
-             last_message_at, last_message_preview, last_model
+             last_message_at, last_message_preview, last_model, kind, workspace
       FROM bag_threads
       WHERE id = ${threadId} AND user_id = ${userId} AND deleted_at IS NULL
     `
@@ -898,15 +951,23 @@ export async function duplicateThread(
     await sql`
       INSERT INTO bag_threads (
         id, user_id, title, created_at, updated_at,
-        message_count, last_message_at, last_message_preview, last_model
+        message_count, last_message_at, last_message_preview, last_model, kind, workspace
       )
       VALUES (
         ${newChatId}, ${userId}, ${newTitle}, ${now}, ${now},
-        0, NULL, NULL, ${source[0].last_model ?? DEFAULT_MODEL}
+        0, NULL, NULL, ${source[0].last_model ?? DEFAULT_MODEL}, ${source[0].kind ?? 'chat'}, ${source[0].workspace ?? ''}
       )
     `
     await ensureUser(sql, userId)
     await setActiveThread(sql, userId, newChatId)
+
+    if (source[0].kind === 'agent') {
+      await sql`
+        INSERT INTO bag_agent_runs (thread_id, user_id, run, created_at)
+        SELECT ${newChatId}, user_id, run, created_at FROM bag_agent_runs
+        WHERE thread_id = ${threadId} AND user_id = ${userId} ORDER BY id
+      `
+    }
 
     const messages = await sql<Array<{
       role: string; content: string; model: string; message_time: Date; user_email: string | null

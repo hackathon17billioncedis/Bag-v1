@@ -15,16 +15,22 @@ export default function MemoryPage() {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editText, setEditText] = useState('')
   const [isSaving, setIsSaving] = useState(false)
+  const [adding, setAdding] = useState(false)
+  const [newText, setNewText] = useState('')
 
   const loadSession = useCallback(async () => {
+    let signedIn = false
     try {
       const response = await fetch(apiUrl('/api/auth/me'))
       if (response.ok) {
         const payload = (await response.json()) as { user: SessionUser | null }
         setSessionUser(payload.user)
+        signedIn = Boolean(payload.user)
       }
     } catch {
-      // Ignore
+      setError('Could not load your account.')
+    } finally {
+      if (!signedIn) setIsLoading(false)
     }
   }, [])
 
@@ -54,8 +60,10 @@ export default function MemoryPage() {
   }, [loadSession, loadMemory])
 
   const handleAdd = async () => {
-    const text = window.prompt('Enter a memory note to save:')
-    if (!text || !text.trim() || !sessionUser?.id) return
+    const text = newText.trim()
+    if (!text || !sessionUser?.id) return
+    setIsSaving(true)
+    setError('')
 
     try {
       const response = await fetch(apiUrl('/api/memory'), {
@@ -64,6 +72,8 @@ export default function MemoryPage() {
         body: JSON.stringify({ text: text.trim() }),
       })
       if (response.ok) {
+        setNewText('')
+        setAdding(false)
         await loadMemory()
       } else {
         const payload = await response.json().catch(() => ({}))
@@ -71,6 +81,8 @@ export default function MemoryPage() {
       }
     } catch {
       setError('Failed to add memory.')
+    } finally {
+      setIsSaving(false)
     }
   }
 
@@ -151,18 +163,30 @@ export default function MemoryPage() {
             <div>
               <div className="section-title">Saved memories</div>
               <p className="section-subtitle">
-                Bag-v1 keeps useful details you mention in chat. You can edit or delete any note below.
+                Saved details can personalize future chats. Edit or delete them here. Personalization can be turned off in Settings.
               </p>
             </div>
             <button
               className="button button-primary"
               type="button"
-              onClick={handleAdd}
+              onClick={() => setAdding(true)}
               disabled={!sessionUser || isLoading}
             >
               <Plus size={16} /> Add note
             </button>
           </div>
+
+          {adding && (
+            <form className="memory-edit-wrap" onSubmit={(event) => { event.preventDefault(); void handleAdd() }}>
+              <label htmlFor="new-memory">What should Bag-v2 remember?</label>
+              <textarea id="new-memory" className="textarea" rows={3} maxLength={500} value={newText}
+                onChange={(event) => setNewText(event.target.value)} autoFocus />
+              <div className="memory-edit-actions">
+                <button className="button button-primary" type="submit" disabled={isSaving || !newText.trim()}>Save memory</button>
+                <button className="button button-ghost" type="button" onClick={() => { setAdding(false); setNewText('') }}>Cancel</button>
+              </div>
+            </form>
+          )}
 
           {error ? <div className="error">{error}</div> : null}
 

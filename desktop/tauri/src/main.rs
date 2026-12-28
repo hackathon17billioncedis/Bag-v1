@@ -16,7 +16,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// with elevation; the UI health-polls until services are back.
 #[tauri::command]
 fn restart_services() -> Result<(), String> {
-    let script = "Restart-Service BagV1.Web -ErrorAction SilentlyContinue; Restart-Service BagV1.Agent -ErrorAction SilentlyContinue";
+    let script = "Restart-Service BagV2.Web -ErrorAction SilentlyContinue; Restart-Service BagV2.Agent -ErrorAction SilentlyContinue";
     let command = Command::new("powershell")
         .args([
             "-NoProfile",
@@ -80,10 +80,13 @@ fn is_web_dir(dir: &Path) -> bool {
         || dir.join("server.js").exists()
 }
 
-/// Find the Bag-v1 web app (Next.js) directory on this machine.
+/// Find the Bag-v2 web app (Next.js) directory on this machine.
 fn find_web_dir() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
+    if let Ok(dir) = std::env::var("BAGV2_APP_DIR") {
+        candidates.push(PathBuf::from(dir));
+    }
     if let Ok(dir) = std::env::var("BAGV1_APP_DIR") {
         candidates.push(PathBuf::from(dir));
     }
@@ -93,8 +96,10 @@ fn find_web_dir() -> Option<PathBuf> {
             candidates.push(exe_dir.to_path_buf());
         }
     }
+    candidates.push(PathBuf::from(r"C:\ProgramData\Bag-v2\app"));
     candidates.push(PathBuf::from(r"C:\ProgramData\Bag-v1\app"));
     // Development / local repo fallback.
+    candidates.push(PathBuf::from(r"C:\Users\Bag-5\Desktop\Bag-v2"));
     candidates.push(PathBuf::from(r"C:\Users\Bag-5\Desktop\Bag-v1"));
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd);
@@ -159,7 +164,7 @@ fn log_line(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(std::env::temp_dir().join("bagv1-desktop.log"))
+        .open(std::env::temp_dir().join("bagv2-desktop.log"))
     {
         let _ = writeln!(f, "{msg}");
     }
@@ -172,9 +177,13 @@ fn find_agent_script() -> Option<PathBuf> {
             candidates.push(exe_dir.join("agent").join("agent_service.py"));
         }
     }
+    if let Ok(dir) = std::env::var("BAGV2_APP_DIR") {
+        candidates.push(PathBuf::from(dir).join("agent").join("agent_service.py"));
+    }
     if let Ok(dir) = std::env::var("BAGV1_APP_DIR") {
         candidates.push(PathBuf::from(dir).join("agent").join("agent_service.py"));
     }
+    candidates.push(PathBuf::from(r"C:\Users\Bag-5\Desktop\Bag-v2\agent\agent_service.py"));
     candidates.push(PathBuf::from(r"C:\Users\Bag-5\Desktop\Bag-v1\agent\agent_service.py"));
     candidates.into_iter().find(|p| p.exists())
 }
@@ -246,7 +255,7 @@ fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![restart_services, pick_workspace_folder])
         .build(tauri::generate_context!())
-        .expect("error while running Bag-v1 desktop application")
+        .expect("error while running Bag-v2 desktop application")
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
                 for slot in [&child_for_exit, &agent_for_exit] {

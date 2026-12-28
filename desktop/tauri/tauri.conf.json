@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Bag-v1",
-  "version": "1.0.2",
-  "identifier": "com.bag-v1.desktop",
+  "productName": "Bag-v2",
+  "version": "2.0.0",
+  "identifier": "com.bag-v2.desktop",
   "build": {
     "frontendDist": "./frontend",
     "devUrl": null,
@@ -14,8 +14,8 @@
     "windows": [
       {
         "label": "main",
-        "url": "http://127.0.0.1:3002/",
-        "title": "Bag-v1",
+        "url": "index.html",
+        "title": "Bag-v2",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,
@@ -33,7 +33,7 @@
     "targets": "nsis",
     "icon": ["icons/icon.ico", "icons/icon.png", "icons/32x32.png"],
     "category": "Productivity",
-    "shortDescription": "Bag-v1 AI assistant — Chat + local Agent mode",
-    "longDescription": "Bag-v1 desktop: cloud chat plus a local Agent service (127.0.0.1:8001) that builds with the user's own API keys."
+    "shortDescription": "Bag-v2 AI assistant — Chat + local Agent mode",
+    "longDescription": "Bag-v2 desktop: cloud chat plus a local Agent service (127.0.0.1:8001) that builds with the user's own API keys."
   }
 }

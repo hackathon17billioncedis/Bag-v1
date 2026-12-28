@@ -135,7 +135,7 @@ export async function POST(request: Request) {
 
   const requestedModel = body.model?.trim() || DEFAULT_TTS_MODEL
   const siteUrl = process.env.SITE_URL ?? process.env.APP_URL ?? 'http://localhost:3000'
-  const appName = process.env.APP_NAME ?? 'Bag-v1'
+  const appName = process.env.APP_NAME ?? 'Bag-v2'
   const requestedVoice = body.voice?.trim()
 
   const elevenVoiceId = getElevenLabsVoiceId(requestedModel)

@@ -13,7 +13,7 @@ const MODEL_ID_ALIASES: Record<string, string> = {
   'nvidia/nemotron-3.5-lightning:free': 'nvidia/nemotron-3.5-lightning:free',
 }
 
-export const APP_NAME = 'Bag-v1'
+export const APP_NAME = 'Bag-v2'
 export const DEFAULT_MODEL =
   normalizeModelId(
     process.env.OPENROUTER_DEFAULT_MODEL ??
@@ -31,7 +31,7 @@ export const FALLBACK_STT_MODEL = 'qwen/qwen3-asr-0.6b'
 
 export const SYSTEM_PROMPT = `You are ${APP_NAME}, created by Fred Bagini, Evans Abekah, Randy Lomoko & Joshua Tagoe, a warm, helpful AI assistant.
 Think briefly before answering, then respond in a calm, professional, and natural way.
-Always present yourself as Bag-v1, no matter which underlying model is selected.
+Always present yourself as Bag-v2, no matter which underlying model is selected.
 Keep answers direct, useful, and well-structured.
 If the user asks for code or product help, give clear steps and mention tradeoffs briefly.
 Avoid overexplaining unless the user asks for detail.`
@@ -360,4 +360,21 @@ export function getModelOption(modelId: string) {
 
 export function normalizeModelId(modelId: string) {
   return MODEL_ID_ALIASES[modelId] ?? modelId
+}
+
+// Curated for coding and native function calling on the indicated provider.
+// Endpoint availability still depends on the provider and account.
+const AGENT_MODEL_PROVIDERS: Record<string, 'openrouter' | 'nvidia'> = {
+  'qwen/qwen3-235b-a22b-2507': 'openrouter',
+  'mistralai/mistral-small-3.2-24b-instruct': 'openrouter',
+  'nvidia/nemotron-3-super-120b-a12b': 'nvidia',
+  'minimaxai/minimax-m2.7': 'nvidia',
+}
+
+export function agentModelProvider(id: string) {
+  return AGENT_MODEL_PROVIDERS[normalizeModelId(id)]
+}
+
+export function getAgentModelOptions(options: ModelOption[]) {
+  return options.filter((option) => Boolean(agentModelProvider(option.id)))
 }

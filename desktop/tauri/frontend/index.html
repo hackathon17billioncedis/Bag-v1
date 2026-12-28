@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Bag-v1</title>
+<title>Bag-v2</title>
 <style>
   html,body{height:100%;margin:0}
   body{display:flex;align-items:center;justify-content:center;background:#0b0d10;color:#f3f4f6;font:15px 'Segoe UI',system-ui,sans-serif}
@@ -17,10 +17,10 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>Bag-v1</h1>
-  <p id="msg">Still starting... <small>(start BagV1.Web service)</small></p>
-  <p id="sub">Waiting for http://127.0.0.1:3002</p>
-  <div id="err">Could not reach the local service on port 3100.</div>
+  <h1>Bag-v2</h1>
+  <p id="msg">Starting the local workspace…</p>
+  <p id="sub">Connecting to the local workspace</p>
+  <div id="err">The local web service did not start. Check the desktop service or retry.</div>
   <button id="retry">Retry</button>
 </div>
 <script>
@@ -35,11 +35,15 @@
   }
   function check(){
     if (done) return;
-    fetch(URL, {mode:'no-cors', cache:'no-store'}).then(function(){
+    var controller = new AbortController();
+    var timeout = setTimeout(function(){ controller.abort(); }, 3000);
+    fetch(URL, {mode:'no-cors', cache:'no-store', signal:controller.signal}).then(function(){
+      clearTimeout(timeout);
       if (done) return;
       done = true;
       location.replace(URL);
     }).catch(function(){
+      clearTimeout(timeout);
       if (done) return;
       if (Date.now() - started > 45000) { showError(); return; }
       setTimeout(check, 400);

@@ -40,14 +40,14 @@ export async function GET(
       status: 200,
       headers: {
         'Content-Type': 'application/json',
-        'Content-Disposition': `attachment; filename="bag-v1-export-${chatId}.json"`,
+        'Content-Disposition': `attachment; filename="Bag-v2-export-${chatId}.json"`,
       },
     })
   }
 
   if (format === 'markdown') {
     const lines = [
-      `# Bag-v1 Conversation Export`,
+      `# Bag-v2 Conversation Export`,
       `Chat ID: ${chatId}`,
       `Exported: ${new Date().toISOString()}`,
       `Messages: ${messages.length}`,
@@ -57,7 +57,7 @@ export async function GET(
     ]
 
     for (const msg of messages) {
-      const roleLabel = msg.role === 'user' ? 'You' : 'Bag-v1'
+      const roleLabel = msg.role === 'user' ? 'You' : 'Bag-v2'
       const modelInfo = msg.model ? ` (model: ${msg.model})` : ''
       const timeInfo = msg.timestamp ? ` — ${msg.timestamp}` : ''
       lines.push(`## ${roleLabel}${modelInfo}${timeInfo}`)
@@ -72,7 +72,7 @@ export async function GET(
       status: 200,
       headers: {
         'Content-Type': 'text/markdown; charset=utf-8',
-        'Content-Disposition': `attachment; filename="bag-v1-export-${chatId}.md"`,
+        'Content-Disposition': `attachment; filename="Bag-v2-export-${chatId}.md"`,
       },
     })
   }
