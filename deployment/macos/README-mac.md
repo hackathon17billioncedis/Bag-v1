@@ -19,4 +19,4 @@ Until the macOS build lands, Mac users can run Bag-v2 from source:
 5. Agent service: `python3 agent/agent_service.py` (127.0.0.1:8100)
 6. Optional desktop shell: `cd desktop/tauri && cargo build --release`
 
-See the download page for details: https://jocular-sorbet-d40c07.netlify.app
+See the download page for details: https://bag-v.netlify.app
