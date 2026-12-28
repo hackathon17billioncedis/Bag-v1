@@ -1,12 +1,21 @@
 # Bag-v2
 
-A Next.js + TypeScript AI assistant (Chat + local Agent mode), deployable on Vercel and installable as a Windows desktop app.
+A Next.js + TypeScript AI assistant (Chat + local Agent mode), deployable on Vercel and installable as a Windows desktop app (Linux supported; macOS coming soon).
+
+**Download for end users:** https://bag-v.netlify.app (Windows installer + Linux bundle, macOS soon). Current release: **v2.0.0**.
 
 ## Modes
 
 - **💬 Chat** — cloud chat in the browser/desktop. Model picker (OpenRouter + NVIDIA NIM), streaming replies, voice (dictation + TTS), file attachments, web search, canvas editor with TXT/PDF/Word export, persistent history + auto-memory in Neon.
-- **🤖 Agent** — local build mode. The header toggle switches Chat ↔ Agent. In Agent mode, tasks run through the local agent service (`agent/agent_service.py`, `127.0.0.1:8100`) with your agentic model + BYOK key: it can list/read/write files and run commands inside the workspace folder you provide, with a live tool log. Desktop/localhost only. The **Plan / Build** tabs next to the workspace picker switch between read-only investigation (`list_files`, `read_file`; proposes changes) and full edits/commands. **Browse…** opens the native folder picker. The desktop shell starts the agent service automatically if port 8100 is closed.
+- **🤖 Agent** — local build mode, **locked until sign-in/sign-up**. The header toggle switches Chat ↔ Agent. In Agent mode, tasks run through the local agent service (`agent/agent_service.py`, `127.0.0.1:8100`) with your agentic model + BYOK key (or the Bag-v2 free token, see below): it can list/read/write files and run commands inside the workspace folder you provide, with a live tool log. Desktop/localhost only. The **Plan / Build** tabs next to the workspace picker switch between read-only investigation (`list_files`, `read_file`; proposes changes) and full edits/commands. **Browse…** opens the native folder picker. The desktop shell starts the agent service automatically if port 8100 is closed.
 - **🦙 Ollama** — Settings → Ollama lets you set the Ollama base URL (default `http://127.0.0.1:11434`), add models by name, or fetch installed models (`/api/tags`). Added models appear under **Ollama** in Chat. Agent mode currently offers only its curated coding models with documented tool support. Install from https://ollama.com, then `ollama pull llama3.2`.
+
+## Access: accounts, guest preview & free models
+
+- **Email-code or password sign-in/up** — both methods work for every account (Sign in / Sign up tabs × Email code / Password). Passwords are stored only as scrypt hashes in Neon (`bag_user_password`); password attempts are rate-limited per email/IP.
+- **Free models without exposing the server key** — the real `OPENROUTER_API_KEY` stays server-side (Vercel env / local `.env`). On sign-in each user automatically gets a personal Bag-v2 token (`bag_live_…`, stored hashed in `bag_app_tokens`), which the Agent's `bagfree` provider and free chat use via the `/api/free-chat` proxy. Server-side enforcement: free-model allowlist + daily quota (default 100 requests/day, `FREE_USER_DAILY_LIMIT`). Paid models on the server key are rejected — they need the user's own BYOK key. Settings shows the masked token with a **Regenerate** button (old tokens are revoked immediately).
+- **Guest preview** — logged-out visitors can click **Continue as guest** to mint a temporary 24h token limited to **Llama 3.1 8B only** (20 requests/hour per IP, `GUEST_HOURLY_LIMIT`). Agent mode stays locked for guests.
+- **Kill switches** — set `FREE_MODELS_ENABLED=false` and/or `GUEST_ENABLED=false` to disable free access / guest preview without a code change. Admins can also revoke individual tokens at `/admin`.
 
 ## Features
 
@@ -17,8 +26,8 @@ A Next.js + TypeScript AI assistant (Chat + local Agent mode), deployable on Ver
 - Conversation export as JSON / Markdown / PDF (full thread, not just last reply)
 - Settings dialog — theme, default model, web-search default, TTS model, **BYOK API keys** (OpenRouter / OpenAI / NVIDIA) + custom model ID, persisted per user in Neon
 - Voice mode (STT via Whisper/Qwen ASR + on-device Whisper fallback, TTS via ElevenLabs/Fish Audio)
-- Email OTP authentication — OTPs stored in Neon with per-email/IP rate limiting + resend cooldown; sent via SMTP (Gmail App Password) or Resend (`RESEND_API_KEY`)
-- Admin dashboard at `/admin` (usage stats + user activity), gated by `ADMIN_EMAIL` allowlist or `is_admin` flag
+- Email **OTP or password** authentication — OTPs stored in Neon with per-email/IP rate limiting + resend cooldown; sent via SMTP (Gmail App Password) or Resend (`RESEND_API_KEY`). Password sign-up/in available for all users (scrypt-hashed, rate-limited; see Access above)
+- Admin dashboard at `/admin` (usage stats + user activity + free-token table with revoke), gated by `ADMIN_EMAIL` allowlist or `is_admin` flag
 - **Check for updates** (Settings) — compares against the latest GitHub release via the local agent
 
 ## Desktop app (Windows)
@@ -30,8 +39,10 @@ Bag-v2/
 ├── app/ lib/ components/     web app (Vercel or local :3002)
 ├── agent/agent_service.py    local agent service (:8100)
 ├── desktop/tauri/            Tauri 2 shell (loads webapp on :3002)
-├── deployment/windows/       NSSM service install/uninstall scripts
-└── packaging/Bag-v2.iss      Inno Setup installer
+├── deployment/windows/       NSSM service install/uninstall scripts (Windows)
+├── deployment/linux/         install-linux.sh + launcher + Bag-v2.desktop (Linux)
+├── deployment/macos/         macOS status/notes (coming soon)
+└── packaging/Bag-v2.iss      Inno Setup installer (Windows)
 ```
 
 - Build the shell: `cd desktop/tauri && cargo build --release` (Rust ≥1.77; deps pinned for current stable)
@@ -40,11 +51,19 @@ Bag-v2/
 - Ports are chosen to avoid collisions: 3000 = other local apps, 3100 may be taken — Bag-v2 web uses **3002**, agent **8100**.
 - Updates: publish a GitHub release `vX.Y.Z` with the Setup exe attached; users' **Check for updates** (Settings → via agent `/update/check`) then reports the new version + download link.
 
+## Linux
+
+End users: download `Bag-v2-Linux-2.0.0.tar.gz` from the [download page](https://bag-v.netlify.app) (or the GitHub release), extract it, and run `./install-linux.sh`. Requires Node ≥18, npm, Python 3, curl, tar. It downloads the v2.0.0 source, builds the web app into `~/.local/share/Bag-v2`, creates `.env` from `.env.example` (fill in `DATABASE_URL`, `AUTH_SECRET`, `APP_NAME=Bag-v2`, provider keys), and installs a **Bag-v2** applications-menu launcher (`run-linux.sh` starts the agent on :8100 + web on :3002 and opens the browser). See `deployment/linux/README-linux.md`.
+
+## macOS
+
+**Coming soon** — a native macOS installer is in the works (it needs a Mac build host; see `deployment/macos/README-mac.md`). Until then, Mac users can run from source: Node 20+ and Python 3, `npm install && npm run build && npm start -- -p 3002`, plus `python3 agent/agent_service.py` for Agent mode.
+
 ## Stack
 
 - Next.js 15 App Router · React 19 · TypeScript
 - OpenRouter API (chat) · NVIDIA NIM API (chat/image/TTS/video) · OpenAI (BYOK)
-- Neon Postgres (`@neondatabase/serverless`) — threads, messages, memory, feedback, settings, OTPs
+- Neon Postgres (`@neondatabase/serverless`) — threads, messages, memory, feedback, settings, OTPs, password hashes, app tokens
 - Python agent service (stdlib only) · Tauri 2 desktop shell · NSSM · Inno Setup
 
 ## Environment variables
@@ -63,6 +82,10 @@ SITE_URL=http://localhost:3000
 OPENROUTER_DEFAULT_MODEL=meta-llama/llama-3.1-8b-instruct
 OPENROUTER_MODELS=openrouter/free,recursive/flint-v1.1:free,liquid/lfm-3-1.7b:free,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,nvidia/nemotron-3.5-lightning:free,nvidia/nemotron-3.5-super-vl:free,meta-llama/llama-3.1-8b-instruct,mistralai/mistral-nemo,mistralai/mistral-small-24b-instruct-2501,mistralai/mistral-small-3.2-24b-instruct,qwen/qwen3-235b-a22b-2507
 OPENROUTER_IMAGE_MODEL=black-forest-labs/flux.2-klein-4b
+FREE_MODELS_ENABLED=true            # set false to disable token-based free access
+GUEST_ENABLED=true                  # set false to disable guest preview tokens
+FREE_USER_DAILY_LIMIT=100           # free requests/day per signed-in user (server key)
+GUEST_HOURLY_LIMIT=20               # guest preview requests/hour per IP
 DATABASE_URL=postgresql://user:password@your-neon-host/neondb
 ADMIN_EMAIL=you@example.com
 AUTH_SECRET=replace_with_a_long_random_secret
@@ -80,8 +103,9 @@ Notes:
 - OTP email preference: Resend (if `RESEND_API_KEY` set) → falls back to SMTP with retries. With Resend's onboarding sender, mail only reaches the Resend account owner's address until you verify your own sending domain; then set `SMTP_FROM` to that domain.
 - Gmail SMTP needs 2-Step Verification + a Google **App Password** (spaces are stripped automatically).
 - `AUTH_SECRET` signs the session cookie — required for sign-in to complete.
-- Database tables (`bag_otp`, `bag_feedback`, `bag_user_settings`, `deleted_at`, `is_admin`, …) are created/altered automatically on first use — no manual migration.
-- Users can override provider keys per-account in **Settings → Your API keys (BYOK)**; those take precedence over the env keys above for that user's chats/agent runs.
+- Database tables (`bag_otp`, `bag_user_password`, `bag_app_tokens`, `bag_free_usage`, `bag_feedback`, `bag_user_settings`, `deleted_at`, `is_admin`, …) are created/altered automatically on first use — no manual migration.
+- Users can override provider keys per-account in **Settings → Your API keys (BYOK)**; those take precedence over the env keys above for that user's chats/agent runs. BYOK usage is never quota-limited; the free daily quota applies only when a request falls back to the server key.
+- The server `OPENROUTER_API_KEY` is never sent to clients. Signed-in users receive a personal Bag-v2 token (hashed in Neon) and guests a temporary Llama-3.1-8B-only token; both are validated server-side together with model allowlists and quotas (see Access above).
 
 ## Run locally
 
@@ -95,6 +119,14 @@ npm start -- -p 3002   # http://localhost:3002
 
 Desktop: build/install as above, or run `desktop\tauri\target\release\Bag-v2.exe` while the web (:3002) and agent (:8100) services are up.
 
+Agent service only (for Agent mode / folder picker):
+
+```bash
+python3 agent/agent_service.py   # http://127.0.0.1:8100/health
+```
+
+Linux: see `deployment/linux/README-linux.md` (`install-linux.sh` builds everything and installs a desktop launcher).
+
 ## Build for Vercel
 
 ```bash
@@ -105,8 +137,11 @@ Vercel detects Next.js automatically. Set the env vars above in the project sett
 
 ## Architecture notes
 
-- `app/api/chat/route.ts` — streaming chat; routes per model to OpenRouter, OpenAI (BYOK), or NVIDIA NIM; persists turns to Neon.
-- `app/api/auth/*` — OTP send/verify (Neon-backed, rate-limited), JWT session cookie (`bag-v1-session`, kept for session continuity).
+- `app/api/chat/route.ts` — streaming chat; routes per model to OpenRouter, OpenAI (BYOK), or NVIDIA NIM; persists turns to Neon. Server-key (free) requests are allowlist- and quota-checked; guests must present a preview token and are limited to Llama 3.1 8B.
+- `app/api/free-chat/route.ts` — token-authenticated OpenAI-compatible proxy used by the local agent's `bagfree` provider; the real OpenRouter key stays server-side.
+- `lib/free-access.ts` — Bag-v2 app/guest token issue+verify (hashed), model allowlists, and usage quotas (`bag_app_tokens`, `bag_free_usage`).
+- `app/api/auth/*` — OTP send/verify + password sign-in/sign-up (Neon-backed, rate-limited), app-token issue/rotate (`app-token`), guest preview tokens (`guest-token`), JWT session cookie (`bag-v1-session`, kept for session continuity).
+- `app/api/admin/free-tokens` — admin-only token list/revoke for the `/admin` dashboard.
 - `app/api/feedback`, `app/api/memory`, `app/api/settings`, `app/api/export/[id]`, `app/api/conversations/[id]` — feedback, memory CRUD, per-user settings, thread export/rename/duplicate/delete.
 - `lib/models.ts` — model board (chat + TTS), system prompt, model-id aliases. Free OpenRouter models are live-tested periodically; dead ones are removed.
 - `lib/persistence.ts` — all Neon access (threads, messages, memory, feedback, settings, admin overview, schema bootstrap).
