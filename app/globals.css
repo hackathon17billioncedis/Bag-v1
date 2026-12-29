@@ -2866,3 +2866,15 @@ button:focus-visible, a:focus-visible, select:focus-visible {
   font-size: 11.5px;
   color: var(--accent);
 }
+
+.ollama-tools-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+}

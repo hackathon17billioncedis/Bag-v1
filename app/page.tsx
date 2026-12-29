@@ -99,6 +99,20 @@ type CompactionState = {
   at: string
 }
 
+type OllamaModelDetail = {
+  name: string
+  capabilities: string[]
+  contextLength: number | null
+  agentCapable: boolean
+}
+
+function lookupOllamaDetail(
+  details: Record<string, OllamaModelDetail>,
+  name: string,
+): OllamaModelDetail | undefined {
+  return details[name] ?? details[`${name}:latest`]
+}
+
 type MemoryItem = {
   id: string
   text: string
@@ -230,6 +244,42 @@ export default function HomePage() {
   const [isWorkspaceLoading, setIsWorkspaceLoading] = useState(true)
   const [compaction, setCompaction] = useState<CompactionState | null>(null)
   const [contextNotice, setContextNotice] = useState('')
+  const [ollamaDetails, setOllamaDetails] = useState<Record<string, OllamaModelDetail>>({})
+
+  // Local Ollama models report tool-calling support via Ollama's capabilities;
+  // cache them so tool-capable models stay visible in Agent mode.
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem('bag-v2:ollama-details')
+      if (!raw) return
+      const parsed = JSON.parse(raw) as Record<string, OllamaModelDetail>
+      if (parsed && typeof parsed === 'object') setOllamaDetails(parsed)
+    } catch {
+      // Ignore cache read errors.
+    }
+  }, [])
+
+  const refreshOllamaDetails = useCallback(async () => {
+    if (!sessionUser || isGuest) return
+    try {
+      const response = await fetch(apiUrl('/api/ollama/models'), { cache: 'no-store' })
+      if (!response.ok) return
+      const payload = (await response.json()) as { details?: OllamaModelDetail[] }
+      if (!Array.isArray(payload.details)) return
+      const next: Record<string, OllamaModelDetail> = {}
+      for (const detail of payload.details) {
+        if (detail && typeof detail.name === 'string') next[detail.name] = detail
+      }
+      setOllamaDetails(next)
+      try {
+        window.localStorage.setItem('bag-v2:ollama-details', JSON.stringify(next))
+      } catch {
+        // Ignore cache write errors.
+      }
+    } catch {
+      // Keep cached capabilities when Ollama is unreachable.
+    }
+  }, [sessionUser, isGuest])
 
   const refreshFreeUsage = useCallback(async () => {
     try {
@@ -291,6 +341,11 @@ export default function HomePage() {
   useEffect(() => {
     void refreshFreeUsage()
   }, [refreshFreeUsage, sessionUser?.id, isSettingsOpen])
+
+  useEffect(() => {
+    void refreshOllamaDetails()
+  }, [refreshOllamaDetails, settings.ollamaBaseUrl, settings.ollamaModels])
+
   const [mode, setMode] = useState<'chat' | 'agent'>('chat')
   const [workspace, setWorkspace] = useState('')
   const [isDesktopShell, setIsDesktopShell] = useState(false)
@@ -414,14 +469,24 @@ export default function HomePage() {
       .split(',')
       .map((name) => name.trim())
       .filter(Boolean)
-    return names.map((name) => ({
-      id: `ollama:${name}`,
-      label: `${name} (Ollama)`,
-      category: 'Ollama',
-      description: 'Local model served by Ollama on this machine.',
-      bestFor: 'Local / private',
-    }))
-  }, [settings.ollamaModels])
+    return names.map((name) => {
+      const detail = lookupOllamaDetail(ollamaDetails, name)
+      const supportsTools = detail?.agentCapable === true
+      return {
+        id: `ollama:${name}`,
+        label: `${name} (Ollama)`,
+        category: 'Ollama',
+        description: detail
+          ? supportsTools
+            ? 'Local Ollama model — tool calling supported (Agent + Chat).'
+            : 'Local Ollama model — chat only (no tool calling reported).'
+          : 'Local model served by Ollama on this machine.',
+        bestFor: supportsTools ? 'Local / private · Agent & Chat' : 'Local / private',
+        supportsTools,
+        contextLength: detail?.contextLength ?? null,
+      }
+    })
+  }, [settings.ollamaModels, ollamaDetails])
 
   const modelOptions = useMemo(
     () => [...getModelOptions(), ...ollamaModelOptions],
@@ -725,12 +790,28 @@ export default function HomePage() {
     setOllamaStatus('Fetching from Ollama…')
     try {
       const response = await fetch(apiUrl('/api/ollama/models'))
-      const payload = (await response.json().catch(() => ({}))) as { models?: string[]; error?: string }
+      const payload = (await response.json().catch(() => ({}))) as {
+        models?: string[]
+        details?: OllamaModelDetail[]
+        error?: string
+      }
       if (!response.ok) {
         setOllamaStatus(payload.error || 'Could not reach Ollama.')
         return
       }
       const found = payload.models ?? []
+      if (Array.isArray(payload.details)) {
+        const next: Record<string, OllamaModelDetail> = {}
+        for (const detail of payload.details) {
+          if (detail && typeof detail.name === 'string') next[detail.name] = detail
+        }
+        setOllamaDetails(next)
+        try {
+          window.localStorage.setItem('bag-v2:ollama-details', JSON.stringify(next))
+        } catch {
+          // Ignore cache write errors.
+        }
+      }
       if (found.length === 0) {
         setOllamaStatus('Ollama is running but has no models yet (try: ollama pull llama3.2).')
         return
@@ -741,7 +822,12 @@ export default function HomePage() {
         .filter(Boolean)
       const merged = Array.from(new Set([...existing, ...found]))
       await saveSetting('ollamaModels', merged.join(','))
-      setOllamaStatus(`Added ${merged.length - existing.length} new model(s) from Ollama.`)
+      const detailMap = new Map((payload.details ?? []).map((detail) => [detail.name, detail]))
+      const agentReady = found.filter((name) => (detailMap.get(name) ?? detailMap.get(`${name}:latest`))?.agentCapable).length
+      setOllamaStatus(
+        `Added ${merged.length - existing.length} new model(s) from Ollama` +
+          (agentReady > 0 ? ` · ${agentReady} support Agent tool calling.` : '.'),
+      )
     } catch {
       setOllamaStatus('Could not reach the Ollama endpoint.')
     }
@@ -1498,11 +1584,13 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         const provider = agentModelProvider(model)!
         const appToken = sessionUser ? window.localStorage.getItem(`bag-v2:app-token:${sessionUser.id}`) ?? '' : ''
         const apiKey =
-          provider === 'nvidia'
-            ? settings.apiKeyNvidia ?? ''
-            : provider === 'bagfree'
-              ? appToken
-              : settings.apiKeyOpenRouter ?? ''
+          provider === 'ollama'
+            ? ''
+            : provider === 'nvidia'
+              ? settings.apiKeyNvidia ?? ''
+              : provider === 'bagfree'
+                ? appToken
+                : settings.apiKeyOpenRouter ?? ''
         if (provider === 'bagfree' && !apiKey) {
           throw new Error('No Bag-v2 free token found. Sign in again or regenerate it in Settings.')
         }
@@ -1540,7 +1628,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             runId,
             swarm: { enabled: swarmEnabled && Boolean(workspace.trim()), helper: helperModel && helperProvider ? {
               model: helperModel, provider: helperProvider,
-              apiKey: helperProvider === 'nvidia' ? settings.apiKeyNvidia ?? '' : helperProvider === 'bagfree' ? appToken : settings.apiKeyOpenRouter ?? '',
+              apiKey: helperProvider === 'ollama' ? '' : helperProvider === 'nvidia' ? settings.apiKeyNvidia ?? '' : helperProvider === 'bagfree' ? appToken : settings.apiKeyOpenRouter ?? '',
             } : undefined },
           }),
           signal: controller.signal,
@@ -3233,7 +3321,8 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                 <div className="settings-section-title">Ollama (local models)</div>
                 <p className="helper" style={{ marginBottom: 12 }}>
                   Run models on this machine with Ollama. Added models appear in the model picker under
-                  “Ollama” for both Chat and Agent mode. No API key needed.
+                  “Ollama” for Chat; models whose Ollama capabilities include tool calling also appear in
+                  Agent mode (Plan + Build). No API key needed.
                 </p>
                 <div className="settings-row">
                   <span className="settings-label">Ollama base URL</span>
@@ -3290,6 +3379,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                     {ollamaModelOptions.map((option) => (
                       <span className="ollama-chip" key={option.id}>
                         {option.id.slice('ollama:'.length)}
+                        {option.supportsTools ? <span className="ollama-tools-badge">Agent</span> : null}
                         <button
                           type="button"
                           aria-label={`Remove ${option.label}`}

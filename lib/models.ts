@@ -4,6 +4,10 @@ export type ModelOption = {
   category: string
   description: string
   bestFor: string
+  /** Set for local Ollama models: true when Ollama reports tool-calling support. */
+  supportsTools?: boolean
+  /** Model context window reported by the provider, when known. */
+  contextLength?: number | null
 }
 
 const MODEL_ID_ALIASES: Record<string, string> = {
@@ -364,6 +368,8 @@ export function normalizeModelId(modelId: string) {
 
 // Curated for coding and native function calling on the indicated provider.
 // Endpoint availability still depends on the provider and account.
+// Local Ollama models are also eligible for Agent when Ollama reports the
+// "tools" capability for them (see getAgentModelOptions).
 const AGENT_MODEL_PROVIDERS: Record<string, 'openrouter' | 'nvidia' | 'bagfree'> = {
   'qwen/qwen3-235b-a22b-2507': 'openrouter',
   'mistralai/mistral-small-3.2-24b-instruct': 'openrouter',
@@ -374,10 +380,22 @@ const AGENT_MODEL_PROVIDERS: Record<string, 'openrouter' | 'nvidia' | 'bagfree'>
   'meta-llama/llama-3.1-8b-instruct': 'bagfree',
 }
 
-export function agentModelProvider(id: string) {
-  return AGENT_MODEL_PROVIDERS[normalizeModelId(id)]
+export type AgentModelProvider = 'openrouter' | 'nvidia' | 'bagfree' | 'ollama'
+
+export function agentModelProvider(id: string): AgentModelProvider | undefined {
+  const normalized = normalizeModelId(id)
+  if (normalized.startsWith('ollama:')) {
+    return 'ollama'
+  }
+  return AGENT_MODEL_PROVIDERS[normalized]
 }
 
 export function getAgentModelOptions(options: ModelOption[]) {
-  return options.filter((option) => Boolean(agentModelProvider(option.id)))
+  return options.filter((option) => {
+    const provider = agentModelProvider(option.id)
+    if (!provider) return false
+    // Local Ollama models only join Agent mode when Ollama reports tool calling.
+    if (provider === 'ollama') return option.supportsTools === true
+    return true
+  })
 }

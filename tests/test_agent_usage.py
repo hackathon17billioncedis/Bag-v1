@@ -110,3 +110,33 @@ class AgentUsageCompactionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OllamaAgentTests(unittest.TestCase):
+    def test_agent_run_supports_ollama_without_api_key(self):
+        seen = []
+
+        def fake_model(provider, key, model, messages, **kwargs):
+            seen.append((provider, key, model, kwargs.get("base_url")))
+            return {"choices": [{"message": {"role": "assistant", "content": "Local done"}}]}
+
+        with tempfile.TemporaryDirectory() as folder, patch("agent_service.call_model", side_effect=fake_model):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.handle_request)
+            thread.start()
+            try:
+                body = json.dumps({"provider": "ollama", "model": "llama3.2:latest",
+                    "prompt": "Say hi", "workspace": folder,
+                    "baseUrl": "http://127.0.0.1:11434"}).encode()
+                request = urllib.request.Request("http://127.0.0.1:%d/agent/run" % server.server_port,
+                    data=body, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(request, timeout=15) as response:
+                    result = json.load(response)
+            finally:
+                thread.join(timeout=2)
+                server.server_close()
+        self.assertEqual(result["reply"], "Local done")
+        self.assertEqual(seen[0][0], "ollama")
+        self.assertEqual(seen[0][1], "")
+        self.assertEqual(seen[0][2], "llama3.2:latest")
+        self.assertEqual(seen[0][3], "http://127.0.0.1:11434")

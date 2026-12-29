@@ -2,6 +2,40 @@ import { NextResponse } from 'next/server'
 import { getSessionUserFromRequest } from '@/lib/auth'
 import { getUserSettings } from '@/lib/persistence'
 
+type OllamaTagModel = {
+  name?: string
+  capabilities?: unknown
+  details?: { context_length?: number } | null
+}
+
+type OllamaModelDetail = {
+  name: string
+  capabilities: string[]
+  contextLength: number | null
+  /** True when Ollama reports tool-calling support — eligible for Agent mode. */
+  agentCapable: boolean
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+}
+
+async function showCapabilities(baseUrl: string, name: string): Promise<string[]> {
+  try {
+    const response = await fetch(`${baseUrl}/api/show`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+      signal: AbortSignal.timeout(2500),
+    })
+    if (!response.ok) return []
+    const payload = (await response.json()) as { capabilities?: unknown }
+    return stringList(payload.capabilities)
+  } catch {
+    return []
+  }
+}
+
 export async function GET(request: Request) {
   const sessionUser = await getSessionUserFromRequest(request)
   if (!sessionUser?.id) {
@@ -27,11 +61,33 @@ export async function GET(request: Request) {
         { status: 502 },
       )
     }
-    const payload = (await response.json()) as { models?: Array<{ name?: string }> }
-    const models = (payload.models ?? [])
-      .map((model) => model.name)
-      .filter((name): name is string => Boolean(name))
-    return NextResponse.json({ baseUrl, models })
+    const payload = (await response.json()) as { models?: OllamaTagModel[] }
+    const tagged = (payload.models ?? []).filter(
+      (model): model is OllamaTagModel & { name: string } =>
+        typeof model?.name === 'string' && model.name.length > 0,
+    )
+
+    const details: OllamaModelDetail[] = await Promise.all(
+      tagged.map(async (model) => {
+        let capabilities = stringList(model.capabilities)
+        if (capabilities.length === 0) {
+          capabilities = await showCapabilities(baseUrl, model.name)
+        }
+        return {
+          name: model.name,
+          capabilities,
+          contextLength:
+            typeof model.details?.context_length === 'number' ? model.details.context_length : null,
+          agentCapable: capabilities.includes('tools'),
+        }
+      }),
+    )
+
+    return NextResponse.json({
+      baseUrl,
+      models: details.map((detail) => detail.name),
+      details,
+    })
   } catch {
     return NextResponse.json(
       { error: `Could not reach Ollama at ${baseUrl}. Is \`ollama serve\` running?` },

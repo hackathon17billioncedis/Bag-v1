@@ -8,7 +8,7 @@ A Next.js + TypeScript AI assistant (Chat + local Agent mode), deployable on Ver
 
 - **💬 Chat** — cloud chat in the browser/desktop. Model picker (OpenRouter + NVIDIA NIM), streaming replies, voice (dictation + TTS), file attachments, web search, canvas editor with TXT/PDF/Word export, persistent history in Neon, auto-memory in local SQLite.
 - **🤖 Agent** — local build mode, **locked until sign-in/sign-up**. The header toggle switches Chat ↔ Agent. In Agent mode, tasks run through the local agent service (`agent/agent_service.py`, `127.0.0.1:8100`) with your agentic model + BYOK key (or the Bag-v2 free token, see below): it can list/read/write files and run commands inside the workspace folder you provide, with a live tool log. Desktop/localhost only. The **Plan / Build** tabs next to the workspace picker switch between read-only investigation (`list_files`, `read_file`; proposes changes) and full edits/commands. **Browse…** opens the native folder picker. The desktop shell starts the agent service automatically if port 8100 is closed.
-- **🦙 Ollama** — Settings → Ollama lets you set the Ollama base URL (default `http://127.0.0.1:11434`), add models by name, or fetch installed models (`/api/tags`). Added models appear under **Ollama** in Chat. Agent mode currently offers only its curated coding models with documented tool support. Install from https://ollama.com, then `ollama pull llama3.2`.
+- **🦙 Ollama** — Settings → Ollama lets you set the Ollama base URL (default `http://127.0.0.1:11434`), add models by name, or fetch installed models (`/api/tags`). Added models appear under **Ollama** in Chat. Models that Ollama reports as tool-capable (`capabilities` includes `tools`, via `/api/tags` or `/api/show`) are marked with an **Agent** badge in Settings and also appear in the **Agent** model picker (Plan + Build, with the same workspace/command security policy); chat-only models stay in Chat. Install from https://ollama.com, then `ollama pull llama3.2`.
 
 ## Access: accounts, guest preview & free models
 
@@ -172,7 +172,7 @@ Vercel detects Next.js automatically. Set the env vars above in the project sett
 
 ## Agent models and extensions
 
-Chat and Agent keep separate model selections. Agent offers a curated list of coding models with documented function calling. Provider availability and account access can still vary. Local Ollama models are currently Chat-only until explicitly qualified for Agent use.
+Chat and Agent keep separate model selections. Agent offers a curated list of cloud coding models with documented function calling, plus local Ollama models that report tool-calling support. Provider availability and account access can still vary. Capabilities are fetched from Ollama when you sign in / change models, cached locally, and refreshed with **Fetch from Ollama**.
 
 In Agent mode, open **Agent instructions, skills & MCP tools** after choosing a workspace.
 
