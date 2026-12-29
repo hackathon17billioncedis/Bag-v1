@@ -2,7 +2,7 @@
 
 A Next.js + TypeScript AI assistant (Chat + local Agent mode), deployable on Vercel and installable as a Windows desktop app (Linux supported; macOS coming soon).
 
-**Download for end users:** https://bag-v.netlify.app (Windows installer + Linux bundle, macOS soon). Current release: **v2.0.1**.
+**Download for end users:** https://bag-v.netlify.app (Windows installer + Linux bundle, macOS soon). Current release: **v2.0.2**.
 
 ## Modes
 
@@ -64,14 +64,14 @@ Bag-v2/
 ```
 
 - Build the shell: `cd desktop/tauri && cargo build --release` (Rust ≥1.77; deps pinned for current stable)
-- Compile installer: `ISCC.exe packaging\Bag-v2.iss` → `Downloads\Bag-v2-Setup-2.0.1.exe`
+- Compile installer: `ISCC.exe packaging\Bag-v2.iss` → `Downloads\Bag-v2-Setup-2.0.2.exe`
 - Install services (elevated): `deployment\windows\install-services.ps1 [-AppDir <Bag-v2 path>] [-AgentDir <agent path>]` — registers `BagV2.Web` (:3002) and `BagV2.Agent` (:8100) as auto-start Windows services via NSSM, with log rotation. Uninstall: `uninstall-services.ps1` (keeps `%ProgramData%\Bag-v2` data).
 - Ports are chosen to avoid collisions: 3000 = other local apps, 3100 may be taken — Bag-v2 web uses **3002**, agent **8100**.
 - Updates: publish a GitHub release `vX.Y.Z` with the Setup exe attached; users' **Check for updates** (Settings → via agent `/update/check`) then reports the new version + download link.
 
 ## Linux
 
-End users: download `Bag-v2-Linux-2.0.1.tar.gz` from the [download page](https://bag-v.netlify.app) (or the GitHub release), extract it, and run `./install-linux.sh`. Requires Node ≥18, npm, Python 3, curl, tar. It downloads the v2.0.1 source, builds the web app into `~/.local/share/Bag-v2`, creates `.env` from `.env.example` (fill in `DATABASE_URL`, `AUTH_SECRET`, `APP_NAME=Bag-v2`, provider keys), and installs a **Bag-v2** applications-menu launcher (`run-linux.sh` starts the agent on :8100 + web on :3002 and opens the browser). See `deployment/linux/README-linux.md`.
+End users: download `Bag-v2-Linux-2.0.2.tar.gz` from the [download page](https://bag-v.netlify.app) (or the GitHub release), extract it, and run `./install-linux.sh`. Requires Node ≥18, npm, Python 3, curl, tar. It downloads the v2.0.2 source, builds the web app into `~/.local/share/Bag-v2`, creates `.env` from `.env.example` (fill in `DATABASE_URL`, `AUTH_SECRET`, `APP_NAME=Bag-v2`, provider keys), and installs a **Bag-v2** applications-menu launcher (`run-linux.sh` starts the agent on :8100 + web on :3002 and opens the browser). See `deployment/linux/README-linux.md`.
 
 ## macOS
 

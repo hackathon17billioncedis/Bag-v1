@@ -267,7 +267,7 @@ class StdioMcp:
         threading.Thread(target=read_lines, daemon=True).start()
         try:
             result = self.request("initialize", {"protocolVersion": "2025-11-25",
-                "capabilities": {}, "clientInfo": {"name": "Bag-v2", "version": "2.0.1"}})
+                "capabilities": {}, "clientInfo": {"name": "Bag-v2", "version": "2.0.2"}})
             if result.get("protocolVersion") not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
                 raise ValueError("Unsupported MCP protocol version.")
             self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -523,7 +523,7 @@ def _load_env():
             break
 if __name__ == "__main__":
     _load_env()
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 UPDATE_REPO = "hackathon17billioncedis/Bag-v1"
 UPDATE_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 
