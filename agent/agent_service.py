@@ -1,14 +1,65 @@
 #!/usr/bin/env python3
 """Bag-v2 Agent Service (local, BYOK).
-Listens on http://127.0.0.1:8001. The user enables Agent Mode in the UI
+Listens on http://127.0.0.1:8100. The user enables Agent Mode in the UI
 (that is the authorization), then this service runs a tool loop against
 the user's OWN provider key (OpenRouter / OpenAI / NVIDIA) inside the
 chosen workspace. No per-action approval prompts.
-Tools: list_files, read_file, write_file, run_command.
+Tools: list_files, find_files, read_file, search_files, write_file, edit_file,
+delete_file, run_command, ollama_models, analyze_file, create_document
+(plus delegate_tasks and MCP tools).
 """
-import json, os, re, subprocess, urllib.request, urllib.error
+import hmac, json, os, re, shutil, subprocess, threading, time, urllib.request, urllib.error, uuid
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
+
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
+DEFAULT_ALLOWED_ORIGINS = (
+    "http://127.0.0.1:3002",
+    "http://localhost:3002",
+    "http://127.0.0.1:3100",
+    "http://localhost:3100",
+    "tauri://localhost",
+    "https://tauri.localhost",
+)
+
+
+def allowed_origins():
+    extra = os.environ.get("BAGV2_ALLOWED_ORIGINS", "")
+    return {
+        item.strip().rstrip("/")
+        for item in (*DEFAULT_ALLOWED_ORIGINS, *extra.split(","))
+        if item.strip()
+    }
+
+
+def origin_allowed(origin):
+    return bool(origin) and origin.rstrip("/") in allowed_origins()
+
+
+def required_agent_token():
+    return os.environ.get("BAGV2_AGENT_TOKEN", "").strip()
+
+
+def is_key_handle(value):
+    return isinstance(value, str) and value.startswith("bagkey_")
+
+
+def resolve_key_handle(value, proxy_base=None):
+    """Redeem a short-lived BYOK handle through the local web server."""
+    if not is_key_handle(value):
+        return value
+    base = (proxy_base or os.environ.get("BAGV2_PROXY_URL") or "http://127.0.0.1:3002").rstrip("/")
+    headers = {"Content-Type": "application/json"}
+    token = required_agent_token()
+    if token:
+        headers["X-Bagv2-Token"] = token
+    req = urllib.request.Request(
+        base + "/api/agent/resolve-key",
+        data=json.dumps({"handle": value}).encode(),
+        headers=headers,
+    )
+    with urllib.request.urlopen(req, timeout=10) as response:
+        return json.load(response).get("apiKey", "")
 
 def build_messages(system_prompt, prompt, history=None, context=None):
     if isinstance(context, dict):
@@ -267,7 +318,7 @@ class StdioMcp:
         threading.Thread(target=read_lines, daemon=True).start()
         try:
             result = self.request("initialize", {"protocolVersion": "2025-11-25",
-                "capabilities": {}, "clientInfo": {"name": "Bag-v2", "version": "2.0.2"}})
+                "capabilities": {}, "clientInfo": {"name": "Bag-v2", "version": "2.0.3"}})
             if result.get("protocolVersion") not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
                 raise ValueError("Unsupported MCP protocol version.")
             self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -341,24 +392,94 @@ DELEGATE_TOOL = {"type": "function", "function": {
         }, "required": ["task", "files"]}}}, "required": ["tasks"]}}}
 
 RUN_PROGRESS = {}
+# Live per-run stage info: {"stage": "thinking"|"tool"|"delegating"|"compacting", "tool", "args", "step", "startedAt", ...}
+RUN_STATE = {}
 PROGRESS_LOCK = threading.Lock()
+MAX_ACTIVE_RUNS = 2
+RUN_SEMAPHORE = threading.BoundedSemaphore(MAX_ACTIVE_RUNS)
+RUN_TIMEOUT_SECONDS = 30 * 60
+APPROVAL_TIMEOUT_SECONDS = 120
+APPROVALS = {}
+APPROVAL_LOCK = threading.Lock()
+RUN_CTX = threading.local()
+
+
+def _prune_runs():
+    """Bound RUN_PROGRESS/RUN_STATE: drop finished/oldest entries beyond the cap."""
+    with PROGRESS_LOCK:
+        while len(RUN_STATE) > MAX_ACTIVE_RUNS * 4:
+            oldest = min(RUN_STATE, key=lambda rid: RUN_STATE[rid].get("startedAt", 0))
+            RUN_STATE.pop(oldest, None)
+            RUN_PROGRESS.pop(oldest, None)
+        for rid in list(RUN_PROGRESS):
+            if rid not in RUN_STATE:
+                RUN_PROGRESS.pop(rid, None)
+
+
+def _pending_approval(run_id):
+    with APPROVAL_LOCK:
+        for rec in APPROVALS.values():
+            if rec.get("runId") == run_id and rec.get("decision") is None:
+                return {k: rec[k] for k in ("approvalId", "action", "detail", "command", "path") if k in rec}
+    return None
+
+
+def wait_for_approval(action, detail, command="", path=""):
+    """Pause for user approval when the run requires it; timeout/deny blocks."""
+    run_id = getattr(RUN_CTX, "run_id", "") or ""
+    if not getattr(RUN_CTX, "require_approval", False) or not run_id:
+        return True
+    approval_id = uuid.uuid4().hex
+    event = threading.Event()
+    with APPROVAL_LOCK:
+        APPROVALS[approval_id] = {"approvalId": approval_id, "runId": run_id, "action": action,
+                                  "detail": detail[:500], "command": command[:1000], "path": path[:500],
+                                  "decision": None, "event": event}
+    with PROGRESS_LOCK:
+        st = RUN_STATE.get(run_id)
+        if st is not None:
+            st.update({"stage": "awaiting_approval", "tool": action, "updatedAt": time.time(),
+                       "pendingApproval": _pending_approval(run_id)})
+    event.wait(APPROVAL_TIMEOUT_SECONDS)
+    with APPROVAL_LOCK:
+        rec = APPROVALS.pop(approval_id, None)
+    with PROGRESS_LOCK:
+        st = RUN_STATE.get(run_id)
+        if st is not None:
+            st.pop("pendingApproval", None)
+            st["stage"] = "tool"
+    return bool(rec and rec.get("decision") is True)
+
+
+def decide_approval(approval_id, approved):
+    with APPROVAL_LOCK:
+        rec = APPROVALS.get(approval_id)
+        if not rec:
+            return False
+        rec["decision"] = bool(approved)
+        rec["event"].set()
+        return True
 
 def run_helper(index, task, files, workspace, provider, key, model, base_url, log):
     label = f"helper-{index}"
-    def record(tool, args=None):
-        log.append({"tool": f"{label}/{tool}", "args": args or {}})
-    record("started", {"task": task, "files": files})
+    def record(tool, args=None, status="ok", summary=""):
+        entry = {"tool": f"{label}/{tool}", "args": args or {}, "status": status}
+        if summary:
+            entry["summary"] = summary
+        log.append(entry)
+    record("started", {"task": task}, summary="Assigned: " + str(task)[:120])
     try:
         root = pathlib.Path(workspace).resolve()
         allowed = {os.path.normcase(str((root / f).resolve())) for f in files}
         if any(not (root / f).resolve().is_relative_to(root) for f in files):
             raise ValueError("Assigned files must be inside the workspace.")
         helper_tools = [t for t in TOOLS if t["function"]["name"] in
-                        (("list_files", "read_file", "write_file") if allowed else ("list_files", "read_file"))]
+                        (("list_files", "read_file", "find_files", "search_files", "analyze_file", "write_file", "edit_file", "delete_file") if allowed
+                         else ("list_files", "read_file", "find_files", "search_files", "analyze_file"))]
         messages = build_messages(
             f"You are a helper for Bag-v2. Workspace: {root}. Complete only the assigned task. "
             f"Your writable files are {json.dumps(files)}. Do not modify other files. "
-            "Report changes, findings and any blockers to the lead agent.", task)
+            "Report changes, findings and any blockers to the lead agent.\n" + TOOL_GUIDANCE, task)
         for _ in range(12):
             resp = call_model(provider, key, model, messages, base_url=base_url, tool_list=helper_tools)
             msg = resp["choices"][0]["message"]
@@ -371,23 +492,22 @@ def run_helper(index, task, files, workspace, provider, key, model, base_url, lo
                 fn = call["function"]
                 args = json.loads(fn.get("arguments") or "{}")
                 name = fn["name"]
-                record(name, {"path": args.get("path", "")})
-                if name == "write_file":
+                record(name, args, summary=tool_summary(name, args, str(root)))
+                if name in ("write_file", "edit_file", "delete_file"):
                     path = (root / str(args.get("path", ""))).resolve()
                     if os.path.normcase(str(path)) not in allowed:
                         result = "This file is outside your assigned files."
                     else:
                         result = exec_tool(name, args, str(root), "build")
-                elif name in ("list_files", "read_file"):
-                    path = (root / str(args.get("path", "."))).resolve()
-                    result = exec_tool(name, args, str(root), "build") if path.is_relative_to(root) else "Path outside workspace."
+                elif name in ("list_files", "read_file", "find_files", "search_files", "analyze_file"):
+                    result = exec_tool(name, args, str(root), "build")
                 else:
                     result = "Tool unavailable to helpers."
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-        record("iteration limit")
+        record("iteration limit", status="error")
         return {"helper": label, "status": "iter_limit", "reply": "Helper reached its iteration limit."}
     except Exception as e:
-        record("failed")
+        record("failed", status="error", summary=str(e)[:160])
         return {"helper": label, "status": "error", "reply": str(e)}
 
 
@@ -430,6 +550,61 @@ def context_window_for(model):
     if str(model).startswith("ollama:"):
         return OLLAMA_CONTEXT_WINDOW
     return MODEL_CONTEXT_WINDOWS.get(model, DEFAULT_CONTEXT_WINDOW)
+
+
+def relative_display_path(workspace, raw):
+    """Show a workspace-relative path in activity logs instead of an absolute drive path."""
+    if raw is None or raw == "":
+        return "."
+    try:
+        root = workspace_root(workspace)
+        target = pathlib.Path(str(raw))
+        if not target.is_absolute():
+            target = root / target
+        target = target.resolve()
+        if target.is_relative_to(root):
+            return target.relative_to(root).as_posix() or "."
+    except Exception:
+        pass
+    return str(raw)
+
+
+def tool_summary(name, args, workspace):
+    """Short, human-readable target for one tool call."""
+    a = args if isinstance(args, dict) else {}
+    if name == "run_command":
+        command = str(a.get("command") or "").strip()
+        return (" ".join(command.split()))[:180] if command else "missing command"
+    if name in ("read_file", "write_file", "edit_file", "delete_file", "list_files"):
+        return relative_display_path(workspace, a.get("path", "."))
+    if name == "find_files":
+        return str(a.get("pattern") or "*")[:120]
+    if name == "search_files":
+        query = str(a.get("query") or "").strip()[:100]
+        where = relative_display_path(workspace, a.get("path", "."))
+        return f"{query} in {where}" if query else where
+    if name == "ollama_models":
+        return "installed local models"
+    if name in ("create_document", "analyze_file"):
+        return relative_display_path(workspace, a.get("path", ""))
+    if name == "delegate_tasks":
+        tasks = a.get("tasks")
+        return f"{len(tasks) if isinstance(tasks, list) else 0} helper task(s)"
+    if name == "context_compacted":
+        return f"{a.get('messages', 0)} earlier messages"
+    return ""
+
+
+def tool_result_status(result, name):
+    text = str(result or "")
+    if text.startswith("blocked by workspace security policy") or text.startswith("plan mode:"):
+        return "blocked"
+    if text.startswith("tool error:"):
+        return "error"
+    if name == "run_command" and text.startswith("exit="):
+        code = text.splitlines()[0].split("=", 1)[1].strip()
+        return "ok" if code == "0" else "error"
+    return "ok"
 
 
 def estimate_tokens(text):
@@ -523,7 +698,7 @@ def _load_env():
             break
 if __name__ == "__main__":
     _load_env()
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 UPDATE_REPO = "hackathon17billioncedis/Bag-v1"
 UPDATE_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 
@@ -538,47 +713,280 @@ PROVIDERS = {
 }
 
 TOOLS = [
-    {"type":"function","function":{"name":"list_files","description":"List files under a workspace-relative dir","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
-    {"type":"function","function":{"name":"read_file","description":"Read a workspace-relative text file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
-    {"type":"function","function":{"name":"write_file","description":"Create or overwrite a workspace-relative file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
-    {"type":"function","function":{"name":"run_command","description":"Run a shell command in the workspace","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},
+    {"type":"function","function":{"name":"list_files","description":"List files and folders in a workspace-relative directory. Use '.' for the root.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative directory path, default '.'"}},"required":["path"]}}},
+    {"type":"function","function":{"name":"find_files","description":"Find files by glob pattern inside the workspace, e.g. '**/*.js' or 'src/*.tsx'. Returns relative paths.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Workspace-relative glob pattern"},"limit":{"type":"integer","description":"Max results, default 120, max 300"}},"required":["pattern"]}}},
+    {"type":"function","function":{"name":"read_file","description":"Read a text file in the workspace. Optionally pass startLine/endLine (1-based) for part of a large file.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"},"startLine":{"type":"integer","description":"Optional first line to read"},"endLine":{"type":"integer","description":"Optional last line to read"}},"required":["path"]}}},
+    {"type":"function","function":{"name":"search_files","description":"Search text or regex across workspace files and return matching lines with line numbers. Use this to locate code before reading whole files.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Plain text or regex to search for"},"path":{"type":"string","description":"Optional relative directory to search, default '.'"},"glob":{"type":"string","description":"Optional filename glob filter, e.g. '*.js'"},"limit":{"type":"integer","description":"Max matches, default 60, max 200"}},"required":["query"]}}},
+    {"type":"function","function":{"name":"write_file","description":"Create or overwrite a workspace-relative text file. Use edit_file for small changes to existing files.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"},"content":{"type":"string","description":"Full text content"}},"required":["path","content"]}}},
+    {"type":"function","function":{"name":"edit_file","description":"Replace one exact text snippet in an existing file. Shorter and safer than rewriting the whole file; oldText must match exactly once.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"},"oldText":{"type":"string","description":"Exact text to replace (must be unique)"},"newText":{"type":"string","description":"Replacement text"}},"required":["path","oldText","newText"]}}},
+    {"type":"function","function":{"name":"delete_file","description":"Delete a single file inside the workspace. Directories and .git contents cannot be deleted.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative file path"}},"required":["path"]}}},
+    {"type":"function","function":{"name":"run_command","description":"Run a shell command in the workspace directory (e.g. npm test, python -m pytest). Destructive and privileged commands are blocked by policy.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Command to execute"}},"required":["command"]}}},
+    {"type":"function","function":{"name":"ollama_models","description":"List installed local Ollama models and their capabilities (tools, vision). Useful when choosing a local helper model.","parameters":{"type":"object","properties":{}}}},
+    {"type":"function","function":{"name":"analyze_file","description":"Extract structured text from a PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), CSV or text file in the workspace so you can analyze its contents.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative file path"}},"required":["path"]}}},
+    {"type":"function","function":{"name":"create_document","description":"Generate a professionally formatted PDF (.pdf), Word (.docx), PowerPoint (.pptx) or Excel (.xlsx) file in the workspace from a structured spec. Provide sections for PDF/Word, slides for PowerPoint, and sheets for Excel.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Output file path ending in .pdf, .docx, .pptx or .xlsx"},"title":{"type":"string","description":"Document or deck title"},"subtitle":{"type":"string","description":"Optional subtitle"},"author":{"type":"string","description":"Optional author"},"sections":{"type":"array","description":"For PDF/DOCX: [{heading, level, body, bullets, table:{headers,rows}, code}]"},"slides":{"type":"array","description":"For PPTX: [{title, subtitle, bullets, body, table:{headers,rows}, notes}]"},"sheets":{"type":"array","description":"For XLSX: [{name, columns, rows, notes, totalsRow}]"},"content":{"type":"string","description":"Optional markdown text used when sections/slides/sheets are omitted"},"theme":{"type":"object","description":"Optional colors: {primary, accent, light} as hex"}},"required":["path","title"]}}},
 ]
 
-# Toolset available for the local Ollama server (no network, purely local file/chat ops).
-OLLAMA_TOOLS = [
-    {"type":"function","function":{"name":"list_files","description":"List files under a workspace-relative dir","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
-    {"type":"function","function":{"name":"read_file","description":"Read a workspace-relative text file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
-    {"type":"function","function":{"name":"write_file","description":"Create or overwrite a workspace-relative file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
-    {"type":"function","function":{"name":"run_command","description":"Run a shell command in the workspace","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},
-    {"type":"function","function":{"name":"get_tags","description":"Query installed Ollama models and their tags","parameters":{"type":"object","properties":{"baseUrl":{"type":"string"}},"required":["baseUrl"]}}},
-]
+PLAN_TOOLS = [t for t in TOOLS if t["function"]["name"] in ("list_files", "find_files", "read_file", "search_files", "ollama_models", "analyze_file")]
+BUILD_ONLY_TOOLS = {"write_file", "edit_file", "delete_file", "run_command", "create_document"}
+# Local Ollama models use the same structured toolset as cloud models.
+OLLAMA_TOOLS = TOOLS
+
+TOOL_GUIDANCE = (
+    "Tool tips: locate files with find_files and code with search_files before calling read_file; "
+    "use analyze_file to extract text from PDF/Word/Excel/PowerPoint/CSV files; "
+    "use edit_file for targeted changes to existing files and write_file for new files; "
+    "use create_document when asked for a PDF, Word, PowerPoint or Excel file — build a real "
+    "structured spec (sections/slides/sheets with headings, bullets and tables), not plain text; "
+    "use run_command to install dependencies and run tests. Keep tool calls small and precise."
+)
+
+SKIP_DIRS = {".git", "node_modules", ".next", "__pycache__", ".venv", "venv", "dist", "build"}
+MAX_FILE_READ_BYTES = 500000
+
+
+def _safe_int(value, default, minimum, maximum):
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, result))
+
+
+def _ensure_writable(root, target):
+    rel = target.relative_to(root).parts
+    if ".git" in rel:
+        raise WorkspaceViolation("Writing inside .git is blocked.")
+
+
+def _local_search_files(root, query, subdir, glob_filter, limit):
+    try:
+        pattern = re.compile(query, re.IGNORECASE)
+    except re.error:
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+    glob_re = None
+    if glob_filter:
+        glob_re = re.compile(re.escape(str(glob_filter)).replace(r"\*", ".*").replace(r"\?", ".") + "$", re.IGNORECASE)
+    matches = []
+    truncated = False
+    for dirpath, dirnames, filenames in os.walk(subdir, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not (pathlib.Path(dirpath) / d).is_symlink())
+        for name in sorted(filenames):
+            if glob_re and not glob_re.search(name):
+                continue
+            full = pathlib.Path(dirpath) / name
+            if full.is_symlink() or not full.is_file():
+                continue
+            try:
+                if full.stat().st_size > MAX_FILE_READ_BYTES:
+                    continue
+                with open(full, "rb") as f:
+                    head = f.read(8192)
+                    if b"\x00" in head:
+                        continue
+                    text = head + f.read()
+                rel = full.relative_to(root).as_posix()
+                for lineno, line in enumerate(text.decode("utf-8", errors="replace").splitlines(), 1):
+                    if pattern.search(line):
+                        matches.append(f"{rel}:{lineno}: {line.strip()[:240]}")
+                        if len(matches) >= limit:
+                            truncated = True
+                            break
+            except OSError:
+                continue
+            if truncated:
+                break
+        if truncated:
+            break
+    if not matches:
+        return "no matches"
+    out = f"{len(matches)} match{'es' if len(matches) != 1 else ''}" + (" (truncated)" if truncated else "") + "\n" + "\n".join(matches)
+    return out[:30000]
+
+
+
+def assert_allowed_ollama_base_url(raw):
+    """SSRF guard: Ollama base URLs must be loopback (or OLLAMA_ALLOWED_HOSTS)."""
+    from urllib.parse import urlparse as _up
+    u = _up(str(raw or ""))
+    if u.scheme not in ("http", "https") or u.username or u.password:
+        raise ValueError("Ollama base URL must be http(s) without credentials.")
+    host = (u.hostname or "").lower()
+    extra = {h.strip().lower() for h in os.environ.get("OLLAMA_ALLOWED_HOSTS", "").split(",") if h.strip()}
+    if not (host == "localhost" or host == "::1" or host.startswith("127.") or host in extra):
+        raise ValueError("Ollama base URL must be a loopback address (127.0.0.1 / localhost).")
+    return str(raw).rstrip("/")
+
+def _ollama_models_list():
+    base = assert_allowed_ollama_base_url(os.environ.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434")
+    host = urlparse(base).hostname
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise WorkspaceViolation("Only a local Ollama server is supported.")
+    with urllib.request.urlopen(base + "/api/tags", timeout=6) as r:
+        data = json.load(r)
+    models = data.get("models") or []
+    rows = []
+    for item in models[:20]:
+        name = str(item.get("name") or "")
+        if not name:
+            continue
+        caps = []
+        try:
+            req = urllib.request.Request(base + "/api/show", data=json.dumps({"model": name}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=4) as r:
+                caps = (json.load(r).get("capabilities") or [])
+        except Exception:
+            pass
+        rows.append(f"{name} | {', '.join(caps) if caps else 'unknown capabilities'}")
+    return "\n".join(rows) if rows else "no local Ollama models installed"
+
+
+DOC_ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "doc_engine.cjs")
+MAX_ANALYZE_BYTES = 15 * 1024 * 1024
+MAX_DOC_SPEC_CHARS = 250000
+
+
+def call_doc_engine(payload, timeout=180):
+    """Run the shared Node document engine for Office/PDF generation or parsing."""
+    node = shutil.which("node") or r"C:\Program Files\nodejs\node.exe"
+    if not os.path.isfile(node):
+        return {"ok": False, "error": "Node.js runtime was not found for document processing."}
+    extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+    try:
+        proc = subprocess.run(
+            [node, DOC_ENGINE], input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, env=sandbox_env(), cwd=os.path.dirname(DOC_ENGINE), **extra,
+        )
+        data = json.loads((proc.stdout or "").strip() or "{}")
+        if not data.get("ok"):
+            return {"ok": False, "error": str(data.get("error") or proc.stderr[-500:] or "Document engine failed.")}
+        return data
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Document processing timed out."}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _magic_ok(target):
+    ext = target.suffix.lower()
+    try:
+        head = target.open("rb").read(16)
+    except OSError:
+        return False
+    if ext == ".pdf":
+        return head[:5] == b"%PDF-"
+    if ext in (".docx", ".xlsx", ".xlsm", ".pptx"):
+        if head[:2] != b"PK":
+            return False
+        need = {".docx": b"word/document.xml", ".xlsx": b"xl/workbook.xml", ".xlsm": b"xl/workbook.xml", ".pptx": b"ppt/presentation.xml"}[ext]
+        return need in target.read_bytes()[:2 * 1024 * 1024]
+    if ext == ".png":
+        return head[:8] == bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    if ext in (".jpg", ".jpeg"):
+        return head[:3] == bytes([0xFF, 0xD8, 0xFF])
+    if ext == ".gif":
+        return head[:6].startswith(b"GIF8")
+    if ext in (".exe", ".dll", ".com", ".scr", ".msi"):
+        return False
+    return b"\x00" not in head
+
 
 def exec_tool(name, args, workspace, mode="build"):
-    if mode == "plan" and name in ("write_file", "run_command"):
-        return "plan mode: write_file and run_command are disabled; propose the change instead"
+    a = args if isinstance(args, dict) else {}
+    if mode == "plan" and name in BUILD_ONLY_TOOLS:
+        return f"plan mode: {name} is disabled; propose the change instead"
     try:
         if name == "list_files":
-            _, target = resolve_workspace_path(workspace, args.get("path", "."))
+            _, target = resolve_workspace_path(workspace, a.get("path", "."))
             if not target.is_dir():
                 return "tool error: not a directory"
-            return "\n".join(sorted(os.listdir(target))[:200])
+            entries = sorted(os.listdir(target))[:200]
+            return "\n".join(("▸ " if (target / e).is_dir() else "") + e for e in entries) or "(empty directory)"
+        if name == "find_files":
+            root = workspace_root(workspace)
+            pattern = str(a.get("pattern") or "").strip()
+            if not pattern or pattern.startswith(("~", "/", "\\")) or ".." in pattern.split("/") or re.match(r"^[A-Za-z]:", pattern):
+                raise WorkspaceViolation("Use a workspace-relative glob pattern without '..'.")
+            limit = _safe_int(a.get("limit"), 120, 1, 300)
+            results = []
+            for match in root.glob(pattern):
+                if match.is_symlink() or not match.is_relative_to(root):
+                    continue
+                rel = match.relative_to(root)
+                if any(part in SKIP_DIRS for part in rel.parts):
+                    continue
+                results.append(rel.as_posix() + ("/" if match.is_dir() else ""))
+                if len(results) >= limit:
+                    break
+            results.sort()
+            return f"{len(results)} result(s)" + (" (truncated)" if len(results) >= limit else "") + "\n" + "\n".join(results) if results else "no matching files"
         if name == "read_file":
-            _, target = resolve_workspace_path(workspace, args.get("path", ""), allow_root=False)
+            _, target = resolve_workspace_path(workspace, a.get("path", ""), allow_root=False)
             if not target.is_file():
                 return "tool error: file not found"
+            if target.stat().st_size > MAX_FILE_READ_BYTES:
+                return f"tool error: file exceeds {MAX_FILE_READ_BYTES // 1000} KB; use search_files or startLine/endLine"
             with open(target, encoding="utf-8", errors="replace") as f:
-                return f.read(20000)
+                text = f.read(20000)
+            start = _safe_int(a.get("startLine"), 1, 1, 100000)
+            end = _safe_int(a.get("endLine"), 0, 0, 100000)
+            if start > 1 or end > 0:
+                lines = text.splitlines()
+                text = "\n".join(lines[start - 1:end if end > 0 else None])
+            return text
+        if name == "search_files":
+            root, target = resolve_workspace_path(workspace, a.get("path", "."))
+            if not target.is_dir():
+                return "tool error: not a directory"
+            query = str(a.get("query") or "").strip()
+            if not query:
+                return "tool error: a search query is required"
+            limit = _safe_int(a.get("limit"), 60, 1, 200)
+            return _local_search_files(root, query, target, a.get("glob"), limit)
         if name == "write_file":
-            root, target = resolve_workspace_path(workspace, args.get("path", ""), allow_root=False)
-            if ".git" in target.relative_to(root).parts:
-                raise WorkspaceViolation("Writing inside .git is blocked.")
+            root, target = resolve_workspace_path(workspace, a.get("path", ""), allow_root=False)
+            _ensure_writable(root, target)
             target.parent.mkdir(parents=True, exist_ok=True)
-            content = str(args.get("content", ""))
+            content = str(a.get("content", ""))
+            if len(content.encode("utf-8")) > MAX_FILE_READ_BYTES:
+                return "tool error: content exceeds 500 KB"
             with open(target, "w", encoding="utf-8") as f:
                 f.write(content)
-            return f"wrote {args['path']} ({len(content)} bytes)"
+            return f"wrote {relative_display_path(workspace, target)} ({len(content.encode('utf-8'))} bytes)"
+        if name == "edit_file":
+            root, target = resolve_workspace_path(workspace, a.get("path", ""), allow_root=False)
+            _ensure_writable(root, target)
+            if not target.is_file():
+                return "tool error: file not found"
+            if target.stat().st_size > MAX_FILE_READ_BYTES:
+                return f"tool error: file exceeds {MAX_FILE_READ_BYTES // 1000} KB; edit a smaller file"
+            old = str(a.get("oldText") or "")
+            new = str(a.get("newText") or "")
+            if not old:
+                return "tool error: oldText must not be empty"
+            with open(target, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            count = text.count(old)
+            if count != 1:
+                return f"tool error: oldText matched {count} times; include more context so it matches exactly once"
+            updated = text.replace(old, new, 1)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(updated)
+            return f"edited {relative_display_path(workspace, target)} ({len(old.splitlines())} → {len(new.splitlines())} lines)"
+        if name == "delete_file":
+            if not wait_for_approval("delete_file", f"Delete {a.get('path','')}", path=str(a.get("path", ""))):
+                return "blocked by approval gate: user denied deleting this file"
+            root, target = resolve_workspace_path(workspace, a.get("path", ""), allow_root=False)
+            _ensure_writable(root, target)
+            if not target.is_file() or target.is_symlink():
+                return "tool error: only regular files can be deleted (directories are blocked)"
+            target.unlink()
+            return f"deleted {relative_display_path(workspace, target)}"
         if name == "run_command":
-            command = args.get("command", "")
+            command = str(a.get("command") or "")
+            if not wait_for_approval("run_command", command, command=command):
+                return "blocked by approval gate: user denied this command"
             violation = command_policy_violation(command, workspace)
             if violation:
                 return f"blocked by workspace security policy: {violation}"
@@ -588,6 +996,40 @@ def exec_tool(name, args, workspace, mode="build"):
                                capture_output=True, text=True, timeout=600,
                                env=sandbox_env(), **extra)
             return f"exit={p.returncode}\n--- stdout ---\n{p.stdout[-8000:]}\n--- stderr ---\n{p.stderr[-4000:]}"
+        if name == "ollama_models":
+            return _ollama_models_list()
+        if name == "analyze_file":
+            _, target = resolve_workspace_path(workspace, a.get("path", ""), allow_root=False)
+            if not target.is_file():
+                return "tool error: file not found"
+            if target.stat().st_size > MAX_ANALYZE_BYTES:
+                return "tool error: file exceeds the 15 MB analysis limit"
+            if not _magic_ok(target):
+                return "tool error: file contents do not match its extension"
+            result = call_doc_engine({"action": "analyze", "filePath": str(target), "name": target.name})
+            if not result.get("ok"):
+                return "tool error: " + result["error"]
+            rel = relative_display_path(workspace, target)
+            meta = ", ".join(f"{k}: {v}" for k, v in result.items()
+                             if k in ("pages", "slides", "sheets", "rows") and v)
+            header = f"Analysis of {rel} ({result.get('format', 'file')}, {result.get('size', 0)} bytes{', ' + meta if meta else ''}):"
+            return (header + "\n" + str(result.get("text") or ""))[:24000]
+        if name == "create_document":
+            root, target = resolve_workspace_path(workspace, a.get("path", ""), allow_root=False)
+            _ensure_writable(root, target)
+            ext = target.suffix.lower().lstrip(".")
+            if ext not in ("pdf", "docx", "pptx", "xlsx"):
+                return "tool error: output path must end in .pdf, .docx, .pptx or .xlsx"
+            spec = {k: v for k, v in a.items() if k != "path"}
+            if len(json.dumps(spec, ensure_ascii=False)) > MAX_DOC_SPEC_CHARS:
+                return "tool error: document specification is too large"
+            result = call_doc_engine({"action": "generate", "spec": spec, "outputPath": str(target)})
+            if not result.get("ok"):
+                return "tool error: " + result["error"]
+            details = ", ".join(f"{k}: {v}" for k, v in result.items()
+                                if k in ("pages", "slides", "sheets") and v)
+            size = target.stat().st_size
+            return f"created {relative_display_path(workspace, target)} ({ext.upper()}, {size} bytes{', ' + details if details else ''})"
     except WorkspaceViolation as e:
         return f"blocked by workspace security policy: {e}"
     except Exception as e:
@@ -604,7 +1046,7 @@ def call_model(provider, key, model, messages, base_url=None, tool_list=None):
         body_obj["tools"] = tool_list
     body = json.dumps(body_obj).encode()
     if provider == "ollama":
-        url = (base_url or "http://127.0.0.1:11434").rstrip("/") + "/v1/chat/completions"
+        url = assert_allowed_ollama_base_url(base_url or "http://127.0.0.1:11434") + "/v1/chat/completions"
         headers = {"Content-Type": "application/json"}
     elif provider == "bagfree":
         proxy_base = (base_url or os.environ.get("BAGV2_PROXY_URL") or "http://127.0.0.1:3002").rstrip("/")
@@ -616,8 +1058,6 @@ def call_model(provider, key, model, messages, base_url=None, tool_list=None):
     req = urllib.request.Request(url, data=body, headers=headers)
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.load(r)
-
-PLAN_TOOLS = [t for t in TOOLS if t["function"]["name"] in ("list_files", "read_file")]
 
 def pick_folder(initial_dir=""):
     # WinForms picker in its own STA PowerShell process. A background process has no
@@ -712,30 +1152,96 @@ $f.Close()
 
 class Handler(BaseHTTPRequestHandler):
     def _cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        origin = self.headers.get("Origin")
+        if origin and origin_allowed(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Bagv2-Token")
 
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self._cors()
-        self.end_headers()
+    def _security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
 
     def _json(self, obj, code=200):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self._security_headers()
         self._cors()
         self.end_headers()
         self.wfile.write(json.dumps(obj).encode())
 
+    def _check_origin(self):
+        origin = self.headers.get("Origin")
+        if origin and not origin_allowed(origin):
+            self._json({"error": "Origin is not allowed to access the local agent service."}, 403)
+            return False
+        return True
+
+    def _check_token(self):
+        expected = required_agent_token()
+        if not expected:
+            return True
+        provided = self.headers.get("X-Bagv2-Token") or ""
+        if not provided:
+            auth = self.headers.get("Authorization") or ""
+            provided = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if hmac.compare_digest(provided, expected):
+            return True
+        self._json({"error": "Invalid local agent token."}, 401)
+        return False
+
+    def _read_json_body(self):
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            self._json({"error": "Content-Type must be application/json."}, 415)
+            return None
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._json({"error": "Invalid Content-Length."}, 400)
+            return None
+        if length < 0 or length > MAX_REQUEST_BYTES:
+            self._json({"error": "Request body is too large."}, 413)
+            return None
+        try:
+            parsed = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            self._json({"error": "Invalid JSON body."}, 400)
+            return None
+        if not isinstance(parsed, dict):
+            self._json({"error": "Expected a JSON object."}, 400)
+            return None
+        return parsed
+
+    def do_OPTIONS(self):
+        if not self._check_origin():
+            return
+        self.send_response(204)
+        self._security_headers()
+        self._cors()
+        self.end_headers()
+
     def do_GET(self):
+        if not self._check_origin():
+            return
         parsed = urlparse(self.path)
+        if parsed.path not in ("/health", "/version", "/update/check") and not self._check_token():
+            return
         if parsed.path == "/agent/progress":
             run_id = (parse_qs(parsed.query).get("runId") or [""])[0]
             with PROGRESS_LOCK:
                 progress = RUN_PROGRESS.get(run_id)
+                if progress is not None and len(progress) > 2000:
+                    del progress[:1000]
                 snapshot = list(progress[-500:]) if progress is not None else None
-            return self._json({"log": snapshot or [], "active": snapshot is not None})
+                state = dict(RUN_STATE.get(run_id) or {}) if progress is not None else {}
+            pending = _pending_approval(run_id)
+            if pending: state["pendingApproval"] = pending
+            return self._json({"log": snapshot or [], "active": snapshot is not None, **state})
+        if parsed.path == "/agent/approval":
+            run_id = (parse_qs(parsed.query).get("runId") or [""])[0]
+            return self._json({"pendingApproval": _pending_approval(run_id)})
         if parsed.path == "/files":
             qs = parse_qs(parsed.query)
             workspace = (qs.get("workspace") or [""])[0]
@@ -748,6 +1254,36 @@ class Handler(BaseHTTPRequestHandler):
                     entries.append({"name": name, "type": "dir" if full.is_dir() else "file",
                                     "size": full.stat().st_size if full.is_file() else None})
                 return self._json({"workspace": str(root), "path": sub, "entries": entries})
+            except Exception as e:
+                return self._json({"error": str(e)}, 400)
+        if parsed.path == "/download":
+            qs = parse_qs(parsed.query)
+            workspace = (qs.get("workspace") or [""])[0]
+            sub = (qs.get("path") or [""])[0]
+            try:
+                _, target = resolve_workspace_path(workspace, sub, allow_root=False)
+                if not target.is_file() or target.is_symlink():
+                    return self._json({"error": "File not found."}, 404)
+                if target.stat().st_size > MAX_ANALYZE_BYTES:
+                    return self._json({"error": "File is too large to download."}, 413)
+                content = target.read_bytes()
+                mime = {
+                    ".pdf": "application/pdf",
+                    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    ".csv": "text/csv; charset=utf-8",
+                    ".txt": "text/plain; charset=utf-8",
+                }.get(target.suffix.lower(), "application/octet-stream")
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(content)))
+                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(target.name))
+                self._security_headers()
+                self._cors()
+                self.end_headers()
+                self.wfile.write(content)
+                return
             except Exception as e:
                 return self._json({"error": str(e)}, 400)
         if self.path == "/health":
@@ -772,7 +1308,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        if not self._check_origin() or not self._check_token():
+            return
+        data = self._read_json_body()
+        if data is None:
+            return
         if self.path == "/agent/resources":
             try:
                 return self._json(workspace_resources(data.get("workspace") or ""))
@@ -784,11 +1324,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"path": path or ""})
             except Exception as e:
                 return self._json({"error": str(e)}, 500)
+        if self.path == "/agent/approve":
+            ok = decide_approval(str(data.get("approvalId") or ""), data.get("approved") is True)
+            return self._json({"ok": ok}, 200 if ok else 404)
         if self.path != "/agent/run":
             return self._json({"error": "not found"}, 404)
         provider = data.get("provider", "openrouter")
         key_env = {"openrouter": "OPENROUTER_API_KEY", "openai": "OPENAI_API_KEY", "nvidia": "NVIDIA_API_KEY"}
-        key = data.get("apiKey") or os.environ.get(key_env.get(provider, ""), "")
+        proxy_base = (data.get("proxyUrl") or os.environ.get("BAGV2_PROXY_URL") or "http://127.0.0.1:3002").rstrip("/")
+        raw_key = data.get("apiKey") or os.environ.get(key_env.get(provider, ""), "")
+        try:
+            key = resolve_key_handle(raw_key, proxy_base)
+        except Exception as e:
+            return self._json({"error": "Could not resolve saved API key handle: " + str(e)}, 502)
         model = data.get("model", "")
         raw_workspace = data.get("workspace")
         if not isinstance(raw_workspace, str) or not raw_workspace.strip():
@@ -800,24 +1348,60 @@ class Handler(BaseHTTPRequestHandler):
         prompt = data.get("prompt", "")
         mode = "plan" if data.get("mode") == "plan" else "build"
         base_url = data.get("baseUrl") or os.environ.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434"
+        if provider == "ollama":
+            try:
+                base_url = assert_allowed_ollama_base_url(base_url)
+            except ValueError as e:
+                return self._json({"error": str(e)}, 400)
         if provider not in PROVIDERS or not model or not prompt or (provider != "ollama" and not key):
             return self._json({"error": "provider, model, prompt required (apiKey required except for ollama)"}, 400)
+        # Accept the UI's "ollama:<name>" picker id and talk to Ollama with the bare name.
+        if provider == "ollama" and isinstance(model, str) and model.startswith("ollama:"):
+            model = model[len("ollama:"):]
         if mode == "plan":
             system_prompt = (
                 f"You are Bag-v2 Agent in PLAN mode. Workspace: {workspace}. "
-                "Investigate with list_files and read_file only. Produce a concrete, ordered plan of the "
-                "changes you would make. Do NOT claim to have modified files or run commands; write_file "
-                "and run_command are disabled in plan mode."
+                "Investigate with read-only tools (find_files, search_files, list_files, read_file) only. "
+                "Produce a concrete, ordered plan of the changes you would make. Do NOT claim to have "
+                "modified files or run commands; write tools and run_command are disabled in plan mode.\n"
+                + TOOL_GUIDANCE
             )
             tools = PLAN_TOOLS
         else:
-            system_prompt = f"You are Bag-v2 Agent. Workspace: {workspace}. Build what the user asks using the tools. Finish with a short summary."
+            system_prompt = (
+                f"You are Bag-v2 Agent. Workspace: {workspace}. Build what the user asks using the tools. "
+                "Finish with a short summary.\n" + TOOL_GUIDANCE
+            )
             tools = TOOLS
         log = []
         run_id = str(data.get("runId") or "")[:80]
+        state = {"stage": "starting", "tool": None, "args": {}, "step": 0,
+                 "startedAt": time.time(), "updatedAt": time.time(), "mode": mode, "model": model}
+        if not RUN_SEMAPHORE.acquire(blocking=False):
+            return self._json({"error": "Too many concurrent agent runs (max 2). Try again shortly."}, 429)
+        RUN_CTX.run_id = run_id
+        RUN_CTX.require_approval = data.get("requireApproval") is True or os.environ.get("BAGV2_REQUIRE_APPROVAL") == "1"
+        RUN_CTX.deadline = time.time() + RUN_TIMEOUT_SECONDS
+        _prune_runs()
         if run_id:
             with PROGRESS_LOCK:
                 RUN_PROGRESS[run_id] = log
+                RUN_STATE[run_id] = state
+
+        def set_stage(stage, tool=None, args=None, step=None):
+            if not run_id:
+                return
+            with PROGRESS_LOCK:
+                current = RUN_STATE.get(run_id)
+                if current is None:
+                    return
+                current["stage"] = stage
+                current["tool"] = tool
+                current["args"] = args or {}
+                if step is not None:
+                    current["step"] = step
+                current["updatedAt"] = time.time()
+
         clients, remote_tools = [], {}
         try:
             options = data.get("workspaceOptions") or {}
@@ -852,15 +1436,23 @@ class Handler(BaseHTTPRequestHandler):
             total_prompt_tokens = 0
             last_usage = {"promptTokens": 0, "completionTokens": 0, "totalTokens": 0}
             compactions = []
-            context_window = context_window_for(model)
+            context_window = OLLAMA_CONTEXT_WINDOW if provider == "ollama" else context_window_for(model)
             messages = build_messages(system_prompt, prompt, data.get("history"), data.get("context"))
-            for _ in range(MAX_ITERS):
+            for iteration in range(MAX_ITERS):
+                if time.time() > getattr(RUN_CTX, "deadline", float("inf")):
+                    log.append({"tool": "run_timeout", "step": iteration + 1, "status": "error",
+                                "summary": f"Run exceeded {RUN_TIMEOUT_SECONDS // 60} minute limit", "args": {}})
+                    break
+                set_stage("thinking", step=iteration + 1)
                 if estimate_messages_tokens(messages) >= context_window * COMPACT_THRESHOLD_RATIO:
+                    set_stage("compacting", step=iteration + 1)
                     messages, info = compact_messages(messages, context_window, provider, key, model, base_url)
                     if info:
                         compactions.append(info)
-                        log.append({"tool": "context_compacted", "args": {
-                            "messages": info["compactedCount"], "before": info["before"], "after": info["after"]}})
+                        log.append({"tool": "context_compacted", "step": iteration + 1, "status": "ok",
+                            "summary": f"{info['compactedCount']} earlier messages",
+                            "args": {"messages": info["compactedCount"], "before": info["before"], "after": info["after"]}})
+                    set_stage("thinking", step=iteration + 1)
                 resp = call_model(provider, key, model, messages, base_url=base_url, tool_list=tools)
                 usage = resp.get("usage") if isinstance(resp, dict) else None
                 if isinstance(usage, dict):
@@ -886,6 +1478,7 @@ class Handler(BaseHTTPRequestHandler):
                     args = json.loads(fn.get("arguments") or "{}")
                     if fn["name"] == "delegate_tasks" and swarm_enabled:
                         tasks = args.get("tasks") or []
+                        set_stage("delegating", "delegate_tasks", {"count": len(tasks) if isinstance(tasks, list) else 0})
                         try:
                             if not isinstance(tasks, list) or not 1 <= len(tasks) <= 3 or delegated + len(tasks) > 6:
                                 raise ValueError("Delegate 1–3 tasks per call, up to 6 per run.")
@@ -906,31 +1499,57 @@ class Handler(BaseHTTPRequestHandler):
                             helper = swarm.get("helper") or {}
                             hp = helper.get("provider") or provider
                             hm = helper.get("model") or model
+                            if hp == "ollama" and isinstance(hm, str) and hm.startswith("ollama:"):
+                                hm = hm[len("ollama:"):]
                             hk = helper.get("apiKey") or (key if hp == provider else "")
+                            if is_key_handle(hk):
+                                hk = resolve_key_handle(hk, proxy_base)
                             if hp not in PROVIDERS or not hm or (hp != "ollama" and not hk):
                                 raise ValueError("Configure the helper model and its provider key.")
                             offset = delegated
                             delegated += len(tasks)
-                            log.append({"tool": "delegate_tasks", "args": {"count": len(tasks)}})
+                            entry = {"tool": "delegate_tasks", "step": iteration + 1,
+                                "summary": f"{len(tasks)} helper task(s)", "status": "running",
+                                "args": {"count": len(tasks)}}
+                            log.append(entry)
                             with ThreadPoolExecutor(max_workers=min(3, len(tasks))) as pool:
                                 futures = [pool.submit(run_helper, offset + i + 1, task["task"],
                                     task.get("files") or [], workspace, hp, hk, hm, base_url, log)
                                     for i, task in enumerate(tasks)]
                                 results = [future.result() for future in futures]
                             result = json.dumps(results, ensure_ascii=False)[:30000]
+                            entry["status"] = "ok"
+                            entry["preview"] = result[:600]
                         except Exception as e:
                             result = "Delegation error: " + str(e)
+                            if "entry" in locals():
+                                entry["status"] = "error"
+                                entry["preview"] = result[:600]
                     elif fn["name"] in remote_tools:
                         client, original, server_name = remote_tools[fn["name"]]
-                        log.append({"tool": f"{server_name}/{original}", "args": args})
+                        label = f"{server_name}/{original}"
+                        set_stage("tool", label, args)
+                        entry = {"tool": label, "step": iteration + 1, "status": "running",
+                                 "summary": tool_summary(original, args, workspace), "args": args}
+                        log.append(entry)
                         try:
                             result = json.dumps(client.request("tools/call", {"name": original, "arguments": args}), ensure_ascii=False)[:20000]
                         except Exception as e:
                             result = "MCP tool error: " + str(e)
+                        entry["status"] = tool_result_status(result, original)
+                        entry["preview"] = result[:600]
                     else:
-                        log.append({"tool": fn["name"], "args": args})
+                        set_stage("tool", fn["name"], args)
+                        entry = {"tool": fn["name"], "step": iteration + 1, "status": "running",
+                                 "summary": tool_summary(fn["name"], args, workspace), "args": args}
+                        log.append(entry)
+                        started = time.time()
                         result = exec_tool(fn["name"], args, workspace, mode)
+                        entry["durationMs"] = int((time.time() - started) * 1000)
+                        entry["status"] = tool_result_status(result, fn["name"])
+                        entry["preview"] = str(result)[:600]
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+                    set_stage("thinking", step=iteration + 1)
             return self._json({"status": "iter_limit", "log": log, "mode": mode,
                                "usage": {**last_usage, "calls": usage_calls, "totalPromptTokens": total_prompt_tokens},
                                "compactions": compactions})
@@ -944,6 +1563,8 @@ class Handler(BaseHTTPRequestHandler):
             if run_id:
                 with PROGRESS_LOCK:
                     RUN_PROGRESS.pop(run_id, None)
+                    RUN_STATE.pop(run_id, None)
+            RUN_SEMAPHORE.release()
 
 if __name__ == "__main__":
     print(f"[bag-v2 agent] http://127.0.0.1:{PORT}", flush=True)

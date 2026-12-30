@@ -43,6 +43,10 @@ function sanitizeCompletionJson(text: string): string {
  * Non-streaming OpenAI-compatible pass-through so tool calls survive.
  */
 export async function POST(request: Request) {
+  const declaredLength = Number(request.headers.get('content-length') || 0)
+  if (declaredLength > 2 * 1024 * 1024) {
+    return NextResponse.json({ error: 'Request body too large.' }, { status: 413 })
+  }
   if (!freeModelsEnabled()) {
     return NextResponse.json({ error: 'Free models are currently unavailable.' }, { status: 403 })
   }
@@ -73,6 +77,9 @@ export async function POST(request: Request) {
   }
 
   const model = normalizeModelId((body.model ?? '').trim())
+  if (Array.isArray(body.messages) && body.messages.length > 200) {
+    return NextResponse.json({ error: 'Too many messages (max 200).' }, { status: 413 })
+  }
   if (!model || !Array.isArray(body.messages) || body.messages.length === 0) {
     return NextResponse.json({ error: 'model and messages are required.' }, { status: 400 })
   }

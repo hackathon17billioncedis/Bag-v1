@@ -1,6 +1,7 @@
 import { neon } from '@neondatabase/serverless'
 import { DEFAULT_MODEL } from '@/lib/models'
 import { relevantHistory } from '@/lib/memory-context'
+import { isSecretSettingKey, openSecret, publicSettings, sealSecret } from '@/lib/secret-box'
 
 // Saved memories live in local SQLite (see lib/memory-store.ts); users,
 // threads, messages, settings, tokens and feedback stay in Neon.
@@ -46,7 +47,15 @@ export type AgentUsage = {
 export type AgentRun = {
   prompt: string
   reply: string
-  log: Array<{ tool: string; args: Record<string, unknown> }>
+  log: Array<{
+    tool: string
+    args: Record<string, unknown>
+    step?: number
+    status?: string
+    summary?: string
+    preview?: string
+    durationMs?: number
+  }>
   status: string
   workspace: string
   usage?: AgentUsage
@@ -791,12 +800,21 @@ export async function getUserSettings(userId: string): Promise<{
     `
     const settings: UserSettings = {}
     for (const row of rows) {
-      settings[row.key] = row.value
+      settings[row.key] = isSecretSettingKey(row.key) ? openSecret(String(row.value ?? '')) : String(row.value ?? '')
     }
     return { settings }
   } catch {
     return { settings: {}, error: 'Failed to load settings.' }
   }
+}
+
+/** Settings safe to return to the browser: API keys are replaced with status flags. */
+export async function getPublicUserSettings(userId: string): Promise<{
+  settings: UserSettings
+  error?: string
+}> {
+  const result = await getUserSettings(userId)
+  return { settings: publicSettings(result.settings), ...(result.error ? { error: result.error } : {}) }
 }
 
 export async function updateUserSetting(
@@ -810,10 +828,11 @@ export async function updateUserSetting(
     return { ok: false, error: 'Storage unavailable.' }
   }
 
+  const storedValue = isSecretSettingKey(key) ? sealSecret(String(value ?? '')) : String(value ?? '')
   try {
     await sql`
       INSERT INTO bag_user_settings (user_id, key, value, updated_at)
-      VALUES (${userId}, ${key}, ${value}, now())
+      VALUES (${userId}, ${key}, ${storedValue}, now())
       ON CONFLICT (user_id, key)
       DO UPDATE SET value = EXCLUDED.value, updated_at = now()
     `
@@ -950,6 +969,107 @@ export async function deleteThread(
     return { ok: true }
   } catch {
     return { ok: false, error: 'Failed to delete thread.' }
+  }
+}
+
+/* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   Edit / revert history — keep the first N messages or agent runs
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
+
+async function truncateMessagesInternal(
+  sql: QueryFn,
+  userId: string,
+  chatId: string,
+  requestedKeep: number,
+): Promise<{ ok: boolean; error?: string }> {
+  const rows = await sql<Array<{ id: number; content: string; model: string; message_time: Date }>>`
+    SELECT id, content, model, message_time
+    FROM bag_messages
+    WHERE thread_id = ${chatId} AND user_id = ${userId}
+    ORDER BY id ASC
+  `
+  if (requestedKeep < 0) {
+    return { ok: false, error: 'Invalid position.' }
+  }
+  const keepCount = Math.min(requestedKeep, rows.length)
+  if (keepCount === 0) {
+    await sql`
+      DELETE FROM bag_messages
+      WHERE thread_id = ${chatId} AND user_id = ${userId}
+    `
+  } else {
+    const cutoffId = Number(rows[keepCount - 1].id)
+    await sql`
+      DELETE FROM bag_messages
+      WHERE thread_id = ${chatId} AND user_id = ${userId} AND id > ${cutoffId}
+    `
+  }
+  const last = keepCount > 0 ? rows[keepCount - 1] : null
+  await sql`
+    UPDATE bag_threads
+    SET message_count = ${keepCount},
+        last_message_at = ${last ? new Date(last.message_time).toISOString() : null}::timestamptz,
+        last_message_preview = ${last ? last.content.slice(0, 120) : null},
+        last_model = ${last ? last.model : null},
+        updated_at = now()
+    WHERE id = ${chatId} AND user_id = ${userId}
+  `
+  return { ok: true }
+}
+
+/** Chat threads: keep the first `keepCount` messages, delete everything after. */
+export async function truncateConversation(
+  userId: string,
+  chatId: string,
+  keepCount: number,
+): Promise<{ ok: boolean; error?: string }> {
+  await ensureExtendedTables()
+  const sql = await _getSql()
+  if (!sql) {
+    return { ok: false, error: 'Storage unavailable.' }
+  }
+  try {
+    return await truncateMessagesInternal(sql, userId, chatId, Math.max(0, Math.floor(keepCount)))
+  } catch {
+    return { ok: false, error: 'Failed to update conversation.' }
+  }
+}
+
+/** Agent threads: keep the first `keepRuns` runs (and their saved messages). */
+export async function truncateAgentRuns(
+  userId: string,
+  chatId: string,
+  keepRuns: number,
+): Promise<{ ok: boolean; error?: string }> {
+  await ensureExtendedTables()
+  const sql = await _getSql()
+  if (!sql) {
+    return { ok: false, error: 'Storage unavailable.' }
+  }
+  try {
+    const runs = await sql<Array<{ id: number | string }>>`
+      SELECT id FROM bag_agent_runs
+      WHERE thread_id = ${chatId} AND user_id = ${userId}
+      ORDER BY id ASC
+    `
+    if (keepRuns < 0) {
+      return { ok: false, error: 'Invalid position.' }
+    }
+    const keep = Math.min(Math.floor(keepRuns), runs.length)
+    if (keep === 0) {
+      await sql`
+        DELETE FROM bag_agent_runs
+        WHERE thread_id = ${chatId} AND user_id = ${userId}
+      `
+    } else {
+      await sql`
+        DELETE FROM bag_agent_runs
+        WHERE thread_id = ${chatId} AND user_id = ${userId} AND id > ${Number(runs[keep - 1].id)}
+      `
+    }
+    return await truncateMessagesInternal(sql, userId, chatId, keep * 2)
+  } catch {
+    return { ok: false, error: 'Failed to update agent history.' }
   }
 }
 

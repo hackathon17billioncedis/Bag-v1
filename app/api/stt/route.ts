@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import { getSessionUserFromRequest } from '@/lib/auth'
+import { consumeServiceQuota } from '@/lib/free-access'
 
 const GROQ_TRANSCRIPTIONS_URL = 'https://api.groq.com/openai/v1/audio/transcriptions'
 const OPENROUTER_TRANSCRIPTIONS_URL = 'https://openrouter.ai/api/v1/audio/transcriptions'
@@ -202,6 +203,10 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Please sign in to use voice input.' }, { status: 401 })
   }
 
+  if (!(await consumeServiceQuota('stt', sessionUser.id))) {
+    return NextResponse.json({ error: 'Daily voice quota reached. Try again later.', retryAfterSeconds: 3600 }, { status: 429 })
+  }
+
   const hasGroq = Boolean(process.env.GROQ_API_KEY?.trim())
   const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY?.trim())
   if (!hasGroq && !hasOpenRouter) {
@@ -223,7 +228,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Please provide an audio file.' }, { status: 400 })
   }
   if (file.size > MAX_AUDIO_BYTES) {
-    return NextResponse.json({ error: 'Audio file too large (max 25MB).' }, { status: 400 })
+    return NextResponse.json({ error: 'Audio file too large (max 25MB).' }, { status: 413 })
   }
 
   const audioFile: File = file

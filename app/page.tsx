@@ -11,6 +11,7 @@ import {
   Copy,
   Download,
   Edit3,
+  FilePenLine,
   FolderOpen,
   LoaderCircle,
   LogOut,
@@ -23,9 +24,11 @@ import {
   PhoneOff,
   Plus,
   RefreshCcw,
+  RotateCcw,
   Search,
   Settings,
   Square,
+  Terminal,
   ThumbsDown,
   ThumbsUp,
   Trash2,
@@ -34,9 +37,12 @@ import {
 } from 'lucide-react'
 import Image from 'next/image'
 import { AssistantMessage } from '@/components/assistant-message'
+import { agentServiceUrl } from '@/lib/local-services'
+import { AgentRunCard, agentActivityText, type AgentLogEntry } from '@/components/agent-run-card'
 import { EmailOTPAuth } from '@/components/email-otp-auth'
 import { PasswordAuth } from '@/components/password-auth'
 import { apiUrl } from '@/lib/client-config'
+import { useFreeUsage } from '@/hooks/use-free-usage'
 import type { SessionUser } from '@/lib/auth'
 import {
   APP_NAME,
@@ -79,7 +85,7 @@ type ConversationThread = {
 type AgentRun = {
   prompt: string
   reply: string
-  log: Array<{ tool: string; args: Record<string, unknown> }>
+  log: AgentLogEntry[]
   status: string
   workspace: string
   usage?: {
@@ -113,6 +119,51 @@ function lookupOllamaDetail(
   return details[name] ?? details[`${name}:latest`]
 }
 
+type LiveAgentStatus = {
+  stage: string
+  tool: string | null
+  args: Record<string, unknown>
+  step: number
+  startedAt: number | null
+  pendingApproval?: { approvalId: string; action: string; detail: string; command?: string; path?: string } | null
+}
+
+function agentToolSummary(tool: string | null, args: Record<string, unknown> | undefined): string {
+  if (!tool) return ''
+  const a = args ?? {}
+  if (tool === 'run_command' && typeof a.command === 'string') return a.command.slice(0, 180)
+  if ((tool === 'read_file' || tool === 'write_file' || tool === 'list_files') && typeof a.path === 'string') return a.path
+  if (tool === 'delegate_tasks') return `${Number(a.count) || 0} helper task(s)`
+  if (typeof a.path === 'string') return a.path
+  if (typeof a.task === 'string') return a.task.slice(0, 180)
+  return ''
+}
+
+function describeAgentStage(status: LiveAgentStatus | null): string {
+  if (!status) return 'Starting…'
+  if (status.stage === 'thinking') return 'Thinking about the next step…'
+  if (status.stage === 'compacting') return 'Compacting context to make room…'
+  if (status.stage === 'delegating') return 'Running helper agents…'
+  if (status.stage === 'tool') {
+    const name = status.tool || 'tool'
+    const detail = agentToolSummary(status.tool, status.args)
+    const verb =
+      name === 'run_command' ? 'Running command'
+      : name === 'write_file' ? 'Writing file'
+      : name === 'read_file' ? 'Reading file'
+      : name === 'list_files' ? 'Listing files'
+      : `Running ${name}`
+    return detail ? `${verb}: ${detail}` : verb
+  }
+  return 'Starting…'
+}
+
+function formatElapsedSeconds(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds))
+  if (total < 60) return `${total}s`
+  return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, '0')}s`
+}
+
 type MemoryItem = {
   id: string
   text: string
@@ -120,17 +171,6 @@ type MemoryItem = {
   sourceChatId: string
 }
 
-type FreeUsage = {
-  scope: 'user' | 'guest'
-  enabled: boolean
-  period: 'day' | 'hour'
-  limit: number
-  used: number
-  remaining: number
-  resetsAt: string
-  models: string[]
-  storageAvailable: boolean
-}
 
 type UploadedFile = {
   id: string
@@ -138,6 +178,20 @@ type UploadedFile = {
   type: string
   content: string
   size: number
+  analyzing?: boolean
+  kind?: string
+}
+
+const ANALYZABLE_EXT = /\.(pdf|docx|xlsx|xlsm|pptx|csv|tsv|png|jpe?g|webp|gif|bmp)$/i
+
+function detectDocumentFormat(text: string): 'pdf' | 'docx' | 'pptx' | 'xlsx' | null {
+  const lower = text.toLowerCase()
+  if (!/\b(create|generate|make|build|export|write|produce|draft|prepare)\b/.test(lower)) return null
+  if (/\b(powerpoint|pptx|slides?|deck|presentation)\b/.test(lower)) return 'pptx'
+  if (/\b(excel|xlsx|spreadsheet|workbook)\b/.test(lower)) return 'xlsx'
+  if (/\b(word|docx)\b/.test(lower)) return 'docx'
+  if (/\bpdf\b/.test(lower)) return 'pdf'
+  return null
 }
 
 type VoiceRecognition = {
@@ -217,7 +271,6 @@ export default function HomePage() {
   const [guestToken, setGuestToken] = useState('')
   const [guestBusy, setGuestBusy] = useState(false)
   const [freeTokenStatus, setFreeTokenStatus] = useState('')
-  const [freeUsage, setFreeUsage] = useState<FreeUsage | null>(null)
   const [isSessionLoading, setIsSessionLoading] = useState(true)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
@@ -245,6 +298,13 @@ export default function HomePage() {
   const [compaction, setCompaction] = useState<CompactionState | null>(null)
   const [contextNotice, setContextNotice] = useState('')
   const [ollamaDetails, setOllamaDetails] = useState<Record<string, OllamaModelDetail>>({})
+  const [liveAgentStatus, setLiveAgentStatus] = useState<LiveAgentStatus | null>(null)
+  const [liveAgentPrompt, setLiveAgentPrompt] = useState('')
+  const [agentClock, setAgentClock] = useState(() => Date.now())
+  const [editingIndex, setEditingIndex] = useState<number | null>(null)
+  const [editingText, setEditingText] = useState('')
+  const [editingAgentRun, setEditingAgentRun] = useState<number | null>(null)
+  const [editingAgentText, setEditingAgentText] = useState('')
 
   // Local Ollama models report tool-calling support via Ollama's capabilities;
   // cache them so tool-capable models stay visible in Agent mode.
@@ -281,21 +341,6 @@ export default function HomePage() {
     }
   }, [sessionUser, isGuest])
 
-  const refreshFreeUsage = useCallback(async () => {
-    try {
-      const headers: Record<string, string> = {}
-      if (isGuest && guestToken) headers.Authorization = `Bearer ${guestToken}`
-      const response = await fetch(apiUrl('/api/free-usage'), { headers, cache: 'no-store' })
-      if (!response.ok) {
-        setFreeUsage(null)
-        return
-      }
-      const payload = (await response.json()) as FreeUsage
-      setFreeUsage(payload)
-    } catch {
-      // Keep the last known usage if the lookup fails.
-    }
-  }, [isGuest, guestToken])
 
   useEffect(() => {
     const query = historySearch.trim()
@@ -338,22 +383,27 @@ export default function HomePage() {
   const [settings, setSettings] = useState<Record<string, string>>({})
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
 
-  useEffect(() => {
-    void refreshFreeUsage()
-  }, [refreshFreeUsage, sessionUser?.id, isSettingsOpen])
+  const { freeUsage, refreshFreeUsage } = useFreeUsage(isGuest, guestToken, `${sessionUser?.id ?? ''}:${isSettingsOpen}`)
 
   useEffect(() => {
     void refreshOllamaDetails()
   }, [refreshOllamaDetails, settings.ollamaBaseUrl, settings.ollamaModels])
 
   const [mode, setMode] = useState<'chat' | 'agent'>('chat')
+
+  useEffect(() => {
+    if (!isSending || mode !== 'agent') return
+    setAgentClock(Date.now())
+    const timer = window.setInterval(() => setAgentClock(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [isSending, mode])
   const [workspace, setWorkspace] = useState('')
   const [isDesktopShell, setIsDesktopShell] = useState(false)
   const [isPickingFolder, setIsPickingFolder] = useState(false)
   const [agentMode, setAgentMode] = useState<'plan' | 'build'>('build')
   const [swarmEnabled, setSwarmEnabled] = useState(true)
   const [helperModel, setHelperModel] = useState('')
-  const [liveAgentLog, setLiveAgentLog] = useState<Array<{tool: string; args: Record<string, unknown>}>>([])
+  const [liveAgentLog, setLiveAgentLog] = useState<AgentLogEntry[]>([])
   const [useWorkspaceAgents, setUseWorkspaceAgents] = useState(false)
   const [selectedSkills, setSelectedSkills] = useState<string[]>([])
   const [agentResources, setAgentResources] = useState<{agents: boolean; skills: string[]} | null>(null)
@@ -726,7 +776,7 @@ export default function HomePage() {
     }
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
-      void fetch(`http://127.0.0.1:8100/files?workspace=${encodeURIComponent(workspace)}`, { signal: controller.signal })
+      void fetch(agentServiceUrl(`/files?workspace=${encodeURIComponent(workspace)}`), { signal: controller.signal })
         .then((response) => response.ok ? response.json() : null)
         .then((payload) => { if (!controller.signal.aborted) setAgentFiles(Array.isArray(payload?.entries) ? payload.entries : []) })
         .catch(() => { if (!controller.signal.aborted) setAgentFiles([]) })
@@ -743,7 +793,7 @@ export default function HomePage() {
     setIsPickingFolder(true)
     setError('')
     try {
-      const response = await fetch('http://127.0.0.1:8100/pick-folder', {
+      const response = await fetch(agentServiceUrl('/pick-folder'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ initialDir: workspace || undefined }),
@@ -757,7 +807,7 @@ export default function HomePage() {
         setWorkspace(payload.path)
       }
     } catch {
-      setError('Folder picker needs the local Agent service (127.0.0.1:8100).')
+      setError(`Folder picker needs the local Agent service (${agentServiceUrl()}).`)
     } finally {
       setIsPickingFolder(false)
     }
@@ -1525,11 +1575,16 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     fileInputRef.current?.click()
   }
 
-  const submitChat = async (nextMessage?: string) => {
+  const submitChat = async (
+    nextMessage?: string,
+    baseMessages?: ChatMessage[],
+    options?: { compaction?: CompactionState | null },
+  ) => {
     const messageText = (nextMessage ?? input).trim()
     if (!messageText || isSending || isLoadingConversation) {
       return
     }
+    const history = baseMessages ?? messages
 
     if (mode === 'agent') {
       if (!agentModelProvider(model)) {
@@ -1551,7 +1606,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         setError(e instanceof Error ? e.message : 'Invalid MCP configuration.')
         return
       }
-      const nextMessages: ChatMessage[] = [...messages, { role: 'user', content: messageText }]
+      const nextMessages: ChatMessage[] = [...history, { role: 'user', content: messageText }]
       const agentChatId = chatId || crypto.randomUUID()
       setMessages(nextMessages)
       setInput('')
@@ -1560,6 +1615,9 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
       setIsSending(true)
       setIsThinking(true)
       setAgentStatus('Agent working…')
+      setLiveAgentPrompt(messageText)
+      setAgentClock(Date.now())
+      setLiveAgentStatus({ stage: 'starting', tool: null, args: {}, step: 0, startedAt: Date.now() })
       const controller = new AbortController()
       agentAbortRef.current = controller
       const runId = crypto.randomUUID()
@@ -1583,34 +1641,81 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         const context = contextResponse.ok ? await contextResponse.json() : { saved: [], past: [] }
         const provider = agentModelProvider(model)!
         const appToken = sessionUser ? window.localStorage.getItem(`bag-v2:app-token:${sessionUser.id}`) ?? '' : ''
-        const apiKey =
+        let apiKey =
           provider === 'ollama'
             ? ''
-            : provider === 'nvidia'
-              ? settings.apiKeyNvidia ?? ''
-              : provider === 'bagfree'
-                ? appToken
-                : settings.apiKeyOpenRouter ?? ''
+            : provider === 'bagfree'
+              ? appToken
+              : ''
+        if (provider !== 'ollama' && provider !== 'bagfree') {
+          const handleResponse = await fetch(apiUrl('/api/agent/key'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ provider }),
+          })
+          const handlePayload = handleResponse.ok ? await handleResponse.json() as { handle?: string } : null
+          if (!handlePayload?.handle) {
+            throw new Error('No saved API key for this provider. Add one in Settings.')
+          }
+          apiKey = handlePayload.handle
+        }
+        const helperModelId = helperModel.startsWith('ollama:')
+          ? helperModel.slice('ollama:'.length)
+          : helperModel
+        const helperProvider = helperModel ? agentModelProvider(helperModel) : undefined
+        let helperApiKey = ''
+        if (helperModel && helperProvider && helperProvider !== 'ollama' && helperProvider !== 'bagfree') {
+          const helperHandleResponse = await fetch(apiUrl('/api/agent/key'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ provider: helperProvider }),
+          })
+          const helperHandlePayload = helperHandleResponse.ok ? await helperHandleResponse.json() as { handle?: string } : null
+          helperApiKey = helperHandlePayload?.handle ?? ''
+        } else if (helperProvider === 'bagfree') {
+          helperApiKey = appToken
+        }
         if (provider === 'bagfree' && !apiKey) {
           throw new Error('No Bag-v2 free token found. Sign in again or regenerate it in Settings.')
         }
-        const agentModel = model
-        const helperProvider = helperModel ? agentModelProvider(helperModel) : undefined
-        if (swarmEnabled && agentMode === 'build') {
-          progressTimer = window.setInterval(() => {
-            void fetch(`http://127.0.0.1:8100/agent/progress?runId=${runId}`, {signal: controller.signal})
-              .then(r => r.ok ? r.json() : null)
-              .then(p => {
-                if (polling && Array.isArray(p?.log)) {
-                  setLiveAgentLog(p.log)
-                  setAgentLog(JSON.stringify(p.log, null, 1))
-                  const active = p.log.filter((x: {tool: string}) => /^helper-.*\/started$/.test(x.tool)).length
-                  setAgentStatus(active ? `Agent working · ${active} helpers started` : 'Agent working…')
-                }
-              }).catch(() => {})
-          }, 1000)
-        }
-        const response = await fetch('http://127.0.0.1:8100/agent/run', {
+        // Ollama expects the bare model name (e.g. "lfm3:latest"), not the
+        // picker's "ollama:" prefixed id.
+        const agentModel = provider === 'ollama' && model.startsWith('ollama:')
+          ? model.slice('ollama:'.length)
+          : model
+        progressTimer = window.setInterval(() => {
+          void fetch(agentServiceUrl(`/agent/progress?runId=${runId}`), { signal: controller.signal })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((p) => {
+              if (!polling || !p) return
+              if (Array.isArray(p.log)) {
+                setLiveAgentLog(p.log)
+                setAgentLog(JSON.stringify(p.log, null, 1))
+              }
+              if (p.active === false) return
+              if (typeof p.stage === 'string') {
+                setLiveAgentStatus({
+                  stage: p.stage,
+                  tool: typeof p.tool === 'string' ? p.tool : null,
+                  args: p.args && typeof p.args === 'object' ? p.args : {},
+                  step: Number(p.step) || 0,
+                  startedAt: typeof p.startedAt === 'number' ? p.startedAt * 1000 : Date.now(),
+                })
+              }
+              if (p.stage === 'tool' && typeof p.tool === 'string') {
+                const detail = agentToolSummary(p.tool, p.args)
+                setAgentStatus(`Working · ${p.tool}${detail ? ` · ${detail.slice(0, 60)}` : ''}`)
+              } else if (p.stage === 'delegating') {
+                setAgentStatus('Working · helper agents')
+              } else if (p.stage === 'compacting') {
+                setAgentStatus('Working · compacting context')
+              } else if (p.stage === 'thinking') {
+                setAgentStatus(Number(p.step) > 1 ? `Working · step ${Number(p.step)}` : 'Working · thinking')
+              } else {
+                setAgentStatus('Agent working…')
+              }
+            })
+            .catch(() => {})
+        }, 800)
+        const response = await fetch(agentServiceUrl('/agent/run'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1618,17 +1723,19 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             apiKey,
             model: agentModel,
             baseUrl: provider === 'bagfree' ? window.location.origin : settings.ollamaBaseUrl || 'http://127.0.0.1:11434',
+            proxyUrl: window.location.origin,
             mode: agentMode,
+            requireApproval: agentMode === 'build',
             prompt: messageText,
             workspace: workspace || undefined,
-            history: messages.slice(-16),
+            history: history.slice(-16),
             context,
             workspaceOptions: { useAgents: useWorkspaceAgents, skills: selectedSkills },
             mcpServers,
             runId,
             swarm: { enabled: swarmEnabled && Boolean(workspace.trim()), helper: helperModel && helperProvider ? {
-              model: helperModel, provider: helperProvider,
-              apiKey: helperProvider === 'ollama' ? '' : helperProvider === 'nvidia' ? settings.apiKeyNvidia ?? '' : helperProvider === 'bagfree' ? appToken : settings.apiKeyOpenRouter ?? '',
+              model: helperModelId, provider: helperProvider,
+              apiKey: helperApiKey,
             } : undefined },
           }),
           signal: controller.signal,
@@ -1658,7 +1765,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         setAgentRuns((prev) => [...prev, run])
         if (workspace) {
           try {
-            const filesResponse = await fetch(`http://127.0.0.1:8100/files?workspace=${encodeURIComponent(workspace)}`)
+            const filesResponse = await fetch(agentServiceUrl(`/files?workspace=${encodeURIComponent(workspace)}`))
             const filesPayload = await filesResponse.json()
             setAgentFiles(Array.isArray(filesPayload.entries) ? filesPayload.entries : [])
           } catch {}
@@ -1690,6 +1797,8 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         polling = false
         if (progressTimer !== undefined) window.clearInterval(progressTimer)
         setLiveAgentLog([])
+        setLiveAgentStatus(null)
+        setLiveAgentPrompt('')
         setIsSending(false)
         setIsThinking(false)
         void refreshFreeUsage()
@@ -1700,14 +1809,18 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     const activeChatId = chatId || crypto.randomUUID()
 
     const outboundAttachments = attachments
-    const nextMessages: ChatMessage[] = [...messages, { role: 'user', content: messageText }]
+    const nextMessages: ChatMessage[] = [...history, { role: 'user', content: messageText }]
     setMessages(nextMessages)
     setInput('')
     setError('')
+    setDocumentNotice('')
     setContextNotice('')
     setIsSending(true)
     setIsThinking(true)
-    const compactionOffset = activeCompaction ? activeCompaction.compactedCount : 0
+    const effectiveCompaction = options?.compaction !== undefined ? options.compaction : activeCompaction
+    const compactionOffset = effectiveCompaction && effectiveCompaction.compactedCount <= history.length
+      ? effectiveCompaction.compactedCount
+      : 0
     const outboundMessages = compactionOffset > 0 ? nextMessages.slice(compactionOffset) : nextMessages
 
     try {
@@ -1734,7 +1847,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
           userEmail: sessionUser?.email ?? '',
           chatId: activeChatId,
           messages: outboundMessages,
-          ...(compactionOffset > 0 && activeCompaction ? { compactedSummary: activeCompaction.summary } : {}),
+          ...(compactionOffset > 0 && effectiveCompaction ? { compactedSummary: effectiveCompaction.summary } : {}),
           attachments: outboundAttachments,
         }),
       })
@@ -1775,6 +1888,10 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             setLiveAssistantText(reply)
           }
           setCanvasText(reply)
+          const askedFormat = detectDocumentFormat(messageText)
+          if (askedFormat) {
+            void exportDocument(askedFormat, reply, messageText.split('\n')[0].slice(0, 80))
+          }
           // Voice mode: auto-speak every reply.
           if (isVoiceMode) {
             const speech = stripMarkdownForSpeech(reply)
@@ -1850,6 +1967,10 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
 
       if (finalReply) {
         setCanvasText(finalReply)
+        const askedFormat = detectDocumentFormat(messageText)
+        if (askedFormat) {
+          void exportDocument(askedFormat, finalReply, messageText.split('\n')[0].slice(0, 80))
+        }
         // Voice mode: auto-speak every reply.
         if (isVoiceMode) {
           const speech = stripMarkdownForSpeech(finalReply)
@@ -1892,31 +2013,206 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     void submitChat()
   }
 
+  const startEditMessage = (index: number) => {
+    if (isSending || isLoadingConversation) return
+    setEditingIndex(index)
+    setEditingText(messages[index]?.content ?? '')
+    setEditingAgentRun(null)
+    setEditingAgentText('')
+  }
+
+  const cancelEditMessage = () => {
+    setEditingIndex(null)
+    setEditingText('')
+  }
+
+  const saveEditedMessage = async () => {
+    if (editingIndex === null || isSending) return
+    const index = editingIndex
+    const newText = editingText.trim()
+    if (!newText) return
+    setEditingIndex(null)
+    setEditingText('')
+    const kept = messages.slice(0, index)
+    if (sessionUser?.id && !isGuest && chatId) {
+      const response = await fetch(apiUrl(`/api/conversations/${chatId}`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keepMessages: index }),
+      })
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string }
+        setError(payload.error || 'Could not edit this message.')
+        return
+      }
+    }
+    let nextCompaction = compaction
+    if (chatId && compaction && compaction.compactedCount > index) {
+      nextCompaction = null
+      setCompaction(null)
+      try {
+        window.localStorage.removeItem(`bag-v2:compaction:${chatId}`)
+      } catch {
+        // Ignore storage errors.
+      }
+    }
+    setMessages(kept)
+    setFeedbackSent(new Set())
+    setContextNotice('')
+    await submitChat(newText, kept, {
+      compaction: nextCompaction && nextCompaction.compactedCount <= kept.length ? nextCompaction : null,
+    })
+  }
+
+  const revertChatTo = async (index: number) => {
+    if (isSending || isLoadingConversation) return
+    const keepCount = index + 1
+    if (!window.confirm('Revert to this message? Everything after it will be removed.')) return
+    if (sessionUser?.id && !isGuest && chatId) {
+      const response = await fetch(apiUrl(`/api/conversations/${chatId}`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keepMessages: keepCount }),
+      })
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string }
+        setError(payload.error || 'Could not revert this conversation.')
+        return
+      }
+    }
+    const kept = messages.slice(0, keepCount)
+    setMessages(kept)
+    setFeedbackSent(new Set())
+    setCanvasText(kept.filter((message) => message.role === 'assistant').at(-1)?.content ?? '')
+    if (chatId && compaction && compaction.compactedCount > keepCount) {
+      setCompaction(null)
+      try {
+        window.localStorage.removeItem(`bag-v2:compaction:${chatId}`)
+      } catch {
+        // Ignore storage errors.
+      }
+    }
+    setContextNotice('')
+    setEditingIndex(null)
+    setEditingText('')
+    if (sessionUser?.id && !isGuest && chatId) void syncWorkspace(chatId)
+  }
+
+  const startEditAgentRun = (index: number) => {
+    if (isSending) return
+    setEditingAgentRun(index)
+    setEditingAgentText(agentRuns[index]?.prompt ?? '')
+    setEditingIndex(null)
+    setEditingText('')
+  }
+
+  const saveEditedAgentRun = async () => {
+    if (editingAgentRun === null || isSending) return
+    const index = editingAgentRun
+    const newPrompt = editingAgentText.trim()
+    if (!newPrompt) return
+    setEditingAgentRun(null)
+    setEditingAgentText('')
+    const keptRuns = agentRuns.slice(0, index)
+    if (sessionUser?.id && !isGuest && chatId) {
+      const response = await fetch(apiUrl(`/api/conversations/${chatId}`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keepRuns: index }),
+      })
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string }
+        setError(payload.error || 'Could not edit this task.')
+        return
+      }
+    }
+    const rebuilt = keptRuns.flatMap((run): ChatMessage[] => [
+      { role: 'user', content: run.prompt },
+      { role: 'assistant', content: run.reply },
+    ])
+    setAgentRuns(keptRuns)
+    setMessages(rebuilt)
+    setAgentLog(keptRuns.length ? JSON.stringify(keptRuns.at(-1)?.log ?? [], null, 1) : '')
+    setContextNotice('')
+    await submitChat(newPrompt, rebuilt)
+  }
+
+  const revertAgentTo = async (index: number) => {
+    if (isSending) return
+    const keepRuns = index + 1
+    if (!window.confirm('Revert to this task? Later tasks will be removed.')) return
+    if (sessionUser?.id && !isGuest && chatId) {
+      const response = await fetch(apiUrl(`/api/conversations/${chatId}`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keepRuns }),
+      })
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string }
+        setError(payload.error || 'Could not revert the agent history.')
+        return
+      }
+    }
+    const keptRuns = agentRuns.slice(0, keepRuns)
+    const rebuilt = keptRuns.flatMap((run): ChatMessage[] => [
+      { role: 'user', content: run.prompt },
+      { role: 'assistant', content: run.reply },
+    ])
+    setAgentRuns(keptRuns)
+    setMessages(rebuilt)
+    setAgentLog(keptRuns.length ? JSON.stringify(keptRuns.at(-1)?.log ?? [], null, 1) : '')
+    setAgentStatus(keptRuns.at(-1)?.status || '')
+    setCanvasText(keptRuns.at(-1)?.reply ?? '')
+    setContextNotice('')
+    setEditingAgentRun(null)
+    setEditingAgentText('')
+    if (sessionUser?.id && !isGuest && chatId) void syncWorkspace(chatId)
+  }
+
   const handleAttachmentPick = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? [])
     if (files.length === 0) {
       return
     }
 
-    const nextAttachments: UploadedFile[] = []
-
     for (const file of files) {
-      try {
-        const content = await file.text()
-        nextAttachments.push({
-          id: crypto.randomUUID(),
-          name: file.name,
-          type: file.type || 'text/plain',
-          content: content.slice(0, MAX_ATTACHMENT_CHARS),
-          size: file.size,
-        })
-      } catch {
-        setError(`Unable to read ${file.name}.`)
+      const id = crypto.randomUUID()
+      const placeholder: UploadedFile = {
+        id,
+        name: file.name,
+        type: file.type || 'application/octet-stream',
+        content: '',
+        size: file.size,
+        analyzing: ANALYZABLE_EXT.test(file.name),
       }
-    }
-
-    if (nextAttachments.length > 0) {
-      setAttachments((current) => [...current, ...nextAttachments].slice(-8))
+      setAttachments((current) => [...current, placeholder].slice(-8))
+      try {
+        if (placeholder.analyzing) {
+          const form = new FormData()
+          form.append('file', file)
+          const response = await fetch(apiUrl('/api/documents/analyze'), { method: 'POST', body: form, headers: isGuest && guestToken ? { Authorization: `Bearer ${guestToken}` } : undefined })
+          const payload = (await response.json().catch(() => ({}))) as {
+            error?: string; text?: string; format?: string; pages?: number; slides?: number; sheets?: number
+          }
+          if (!response.ok) throw new Error(payload.error || 'Analysis failed.')
+          const meta = [
+            payload.format?.toUpperCase(),
+            payload.pages ? `${payload.pages} page(s)` : '',
+            payload.slides ? `${payload.slides} slide(s)` : '',
+            payload.sheets ? `${payload.sheets} sheet(s)` : '',
+          ].filter(Boolean).join(', ')
+          placeholder.content = `[Analyzed ${meta || 'file'}: ${file.name}]\n${(payload.text || '').slice(0, MAX_ATTACHMENT_CHARS)}`
+          placeholder.kind = payload.format
+        } else {
+          placeholder.content = (await file.text()).slice(0, MAX_ATTACHMENT_CHARS)
+          placeholder.kind = 'text'
+        }
+        placeholder.analyzing = false
+        setAttachments((current) => current.map((a) => a.id === id ? { ...placeholder } : a))
+      } catch (error) {
+        setAttachments((current) => current.filter((a) => a.id !== id))
+        setError(error instanceof Error ? `Could not analyze ${file.name}: ${error.message}` : `Unable to read ${file.name}.`)
+      }
     }
 
     event.target.value = ''
@@ -1959,45 +2255,49 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
     downloadBlob(canvasText || '', `${baseName}.txt`, 'text/plain;charset=utf-8')
   }
 
-  const downloadPdfFile = async () => {
-    const { jsPDF } = await import('jspdf')
-    const pdf = new jsPDF({ unit: 'pt', format: 'a4' })
-    const margin = 42
-    const width = pdf.internal.pageSize.getWidth() - margin * 2
-    const lines = pdf.splitTextToSize(canvasText || '', width)
-    let cursorY = margin
+  const [documentNotice, setDocumentNotice] = useState('')
 
-    pdf.setFont('times', 'normal')
-    pdf.setFontSize(12)
-    for (const line of lines as string[]) {
-      if (cursorY > pdf.internal.pageSize.getHeight() - margin) {
-        pdf.addPage()
-        cursorY = margin
+  const exportDocument = async (
+    format: 'pdf' | 'docx' | 'pptx' | 'xlsx',
+    content?: string,
+    title?: string,
+    notify = true,
+  ) => {
+    const text = (content ?? canvasText ?? '').trim()
+    if (!text && !title) return
+    try {
+      const response = await fetch(apiUrl('/api/documents/generate'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(isGuest && guestToken ? { Authorization: `Bearer ${guestToken}` } : {}) },
+        body: JSON.stringify({
+          format,
+          title: title || text.split('\n')[0] || 'Bag-v2 Document',
+          content: text,
+          author: sessionUser?.email || 'Bag-v2',
+        }),
+      })
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as { error?: string }
+        throw new Error(payload.error || 'Could not generate the document.')
       }
-      pdf.text(line, margin, cursorY)
-      cursorY += 18
+      const header = response.headers.get('x-bag-document')
+      let filename = `Bag-v2 Document.${format}`
+      let meta = ''
+      if (header) {
+        try {
+          const parsed = JSON.parse(header) as { filename?: string; pages?: number; slides?: number; sheets?: number }
+          if (parsed.filename) filename = parsed.filename
+          meta = [parsed.pages ? `${parsed.pages} pages` : '', parsed.slides ? `${parsed.slides} slides` : '',
+            parsed.sheets ? `${parsed.sheets} sheets` : ''].filter(Boolean).join(', ')
+        } catch {
+          // Ignore metadata parse issues.
+        }
+      }
+      saveBlob(await response.blob(), filename)
+      if (notify) setDocumentNotice(`Generated ${filename}${meta ? ` (${meta})` : ''} — download started.`)
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Document generation failed.')
     }
-
-    const baseName = normalizeFilename(canvasText.split('\n')[0] ?? 'bag-v2')
-    pdf.save(`${baseName}.pdf`)
-  }
-
-  const downloadWordFile = async () => {
-    const { Document, Packer, Paragraph, TextRun } = await import('docx')
-    const doc = new Document({
-      sections: [
-        {
-          properties: {},
-          children: (canvasText || '')
-            .split('\n')
-            .map((line) => new Paragraph({ children: [new TextRun(line || ' ')] })),
-        },
-      ],
-    })
-
-    const blob = await Packer.toBlob(doc)
-    const baseName = normalizeFilename(canvasText.split('\n')[0] ?? 'bag-v2')
-    saveBlob(blob, `${baseName}.docx`)
   }
 
   /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -2039,7 +2339,19 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
         body: JSON.stringify({ settings: { [key]: value } }),
       })
       if (!response.ok) throw new Error('Save failed')
-      setSettings((prev) => ({ ...prev, [key]: value }))
+      setSettings((prev) => {
+        const next = { ...prev }
+        if (/^apiKey/i.test(key)) {
+          const flag = `has${key.charAt(0).toUpperCase()}${key.slice(1)}`
+          next[flag] = value ? 'true' : 'false'
+          if (value) next[`${key}Masked`] = `••••••••${value.slice(-4)}`
+          else delete next[`${key}Masked`]
+          delete next[key]
+        } else {
+          next[key] = value
+        }
+        return next
+      })
       setSettingsNotice('')
     } catch {
       setSettingsNotice('Could not save settings. Please try again.')
@@ -2592,43 +2904,109 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
 
               {messages.map((message, index) => {
                 const isAssistant = message.role === 'assistant'
+                const isEditing = editingIndex === index
 
                 return (
                   <article key={`${message.role}-${index}`} className={`message ${message.role}`}>
                     <div className="message-meta">{message.role === 'user' ? 'You' : APP_NAME}</div>
-                    <div className="bubble">{isAssistant ? <AssistantMessage text={message.content} /> : message.content}</div>
-                    <div className="message-actions">
-                      <button
-                        type="button"
-                        className="message-action"
-                        onClick={() => copyMessage(message.content)}
-                        aria-label="Copy message"
-                      >
-                        <Copy size={14} />
-                      </button>
-                      {isAssistant ? (
-                        <>
+                    {isEditing ? (
+                      <div className="inline-edit">
+                        <textarea
+                          className="textarea inline-edit-input"
+                          value={editingText}
+                          rows={3}
+                          autoFocus
+                          onChange={(event) => setEditingText(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' && !event.shiftKey) {
+                              event.preventDefault()
+                              void saveEditedMessage()
+                            } else if (event.key === 'Escape') {
+                              cancelEditMessage()
+                            }
+                          }}
+                        />
+                        <div className="inline-edit-actions">
                           <button
                             type="button"
-                            className={`message-action${feedbackSent.has(index) ? ' feedback-sent' : ''}`}
-                            onClick={() => sendFeedback(index, 1)}
-                            aria-label={feedbackSent.has(index) ? 'Feedback sent — helpful' : 'Helpful reply'}
-                            disabled={feedbackSent.has(index)}
+                            className="button button-primary"
+                            disabled={!editingText.trim() || isSending}
+                            onClick={() => void saveEditedMessage()}
                           >
-                            <ThumbsUp size={14} />
+                            <Check size={14} /> Save &amp; resend
                           </button>
                           <button
                             type="button"
-                            className={`message-action${feedbackSent.has(index) ? ' feedback-sent' : ''}`}
-                            onClick={() => sendFeedback(index, -1)}
-                            aria-label={feedbackSent.has(index) ? 'Feedback sent — unhelpful' : 'Unhelpful reply'}
-                            disabled={feedbackSent.has(index)}
+                            className="button button-ghost"
+                            onClick={cancelEditMessage}
                           >
-                            <ThumbsDown size={14} />
+                            <X size={14} /> Cancel
                           </button>
-                        </>
-                      ) : null}
-                    </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="bubble">{isAssistant ? <AssistantMessage text={message.content} /> : message.content}</div>
+                    )}
+                    {!isEditing ? (
+                      <div className="message-actions">
+                        <button
+                          type="button"
+                          className="message-action"
+                          onClick={() => copyMessage(message.content)}
+                          aria-label="Copy message"
+                          title="Copy"
+                        >
+                          <Copy size={14} />
+                        </button>
+                        {isAssistant ? (
+                          <>
+                            <button
+                              type="button"
+                              className={`message-action${feedbackSent.has(index) ? ' feedback-sent' : ''}`}
+                              onClick={() => sendFeedback(index, 1)}
+                              aria-label={feedbackSent.has(index) ? 'Feedback sent — helpful' : 'Helpful reply'}
+                              title="Helpful"
+                              disabled={feedbackSent.has(index)}
+                            >
+                              <ThumbsUp size={14} />
+                            </button>
+                            <button
+                              type="button"
+                              className={`message-action${feedbackSent.has(index) ? ' feedback-sent' : ''}`}
+                              onClick={() => sendFeedback(index, -1)}
+                              aria-label={feedbackSent.has(index) ? 'Feedback sent — unhelpful' : 'Unhelpful reply'}
+                              title="Unhelpful"
+                              disabled={feedbackSent.has(index)}
+                            >
+                              <ThumbsDown size={14} />
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="message-action"
+                            onClick={() => startEditMessage(index)}
+                            disabled={isSending || isLoadingConversation}
+                            aria-label="Edit and resend message"
+                            title="Edit &amp; resend"
+                          >
+                            <Edit3 size={14} />
+                          </button>
+                        )}
+                        {index < messages.length - 1 ? (
+                          <button
+                            type="button"
+                            className="message-action"
+                            onClick={() => void revertChatTo(index)}
+                            disabled={isSending || isLoadingConversation}
+                            aria-label="Revert conversation to this message"
+                            title="Revert to here"
+                          >
+                            <RotateCcw size={14} />
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </article>
                 )
               })}
@@ -2651,37 +3029,108 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                   <Bot size={24} />
                   <strong>Agent ready</strong>
                   <span>
-                    Describe a build task below. Tool calls, edits, and command output will appear here as
-                    cards.
+                    Describe a build task below. Each task shows a clean step timeline, grouped file edits,
+                    command output and downloadable documents.
                   </span>
                 </div>
               ) : (
-                agentRuns.map((run, i) => (
-                  <article key={i} className="agent-run">
-                    <div className="agent-run-prompt">{run.prompt}</div>
-                    {run.log.length > 0 ? (
-                      <div className="agent-run-tools">
-                        {run.log.map((call, j) => (
-                          <div key={j} className="agent-tool">
-                            <span className="agent-tool-name">{call.tool}</span>
-                            <span className="agent-tool-args">
-                              {JSON.stringify(call.args).slice(0, 180)}
-                            </span>
+                agentRuns.map((run, i) => {
+                  if (editingAgentRun === i) {
+                    return (
+                      <article key={i} className="task-card">
+                        <div className="inline-edit">
+                          <textarea
+                            className="textarea inline-edit-input"
+                            value={editingAgentText}
+                            rows={3}
+                            autoFocus
+                            onChange={(event) => setEditingAgentText(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter' && !event.shiftKey) {
+                                event.preventDefault()
+                                void saveEditedAgentRun()
+                              } else if (event.key === 'Escape') {
+                                setEditingAgentRun(null)
+                                setEditingAgentText('')
+                              }
+                            }}
+                          />
+                          <div className="inline-edit-actions">
+                            <button
+                              type="button"
+                              className="button button-primary"
+                              disabled={!editingAgentText.trim() || isSending}
+                              onClick={() => void saveEditedAgentRun()}
+                            >
+                              <Check size={14} /> Save &amp; rerun
+                            </button>
+                            <button
+                              type="button"
+                              className="button button-ghost"
+                              onClick={() => {
+                                setEditingAgentRun(null)
+                                setEditingAgentText('')
+                              }}
+                            >
+                              <X size={14} /> Cancel
+                            </button>
                           </div>
-                        ))}
-                      </div>
-                    ) : null}
-                    {run.reply ? <div className="agent-run-reply">{run.reply}</div> : null}
-                    <div className="agent-run-status">{run.status || 'done'}</div>
-                  </article>
-                ))
+                        </div>
+                      </article>
+                    )
+                  }
+                  return (
+                    <AgentRunCard
+                      key={i}
+                      run={run}
+                      canRevert={i < agentRuns.length - 1}
+                      disabled={isSending}
+                      onEdit={() => startEditAgentRun(i)}
+                      onRevert={() => void revertAgentTo(i)}
+                      onCopy={() => copyMessage(run.prompt)}
+                    />
+                  )
+                })
               )}
-              {isSending && liveAgentLog.length > 0 && <article className="agent-run">
-                <div className="pane-title">Live agent activity</div>
-                <div className="agent-run-tools">{liveAgentLog.slice(-12).map((call, i) =>
-                  <div key={i} className="agent-tool"><span className="agent-tool-name">{call.tool}</span>
-                    <span className="agent-tool-args">{String(call.args.task || call.args.path || '')}</span></div>)}</div>
-              </article>}
+              {isSending && mode === 'agent' ? (
+                <article className="task-live-card" aria-live="polite">
+                  <div className="task-live-head">
+                    <span className="task-live-dot" />
+                    <div className="task-live-title">
+                      <strong>{describeAgentStage(liveAgentStatus)}</strong>
+                      {liveAgentPrompt ? <p>{liveAgentPrompt}</p> : null}
+                    </div>
+                    <span className="task-live-clock">
+                      {formatElapsedSeconds((agentClock - (liveAgentStatus?.startedAt ?? agentClock)) / 1000)}
+                    </span>
+                  </div>
+                  <div className="task-live-progress">
+                    <span>{liveAgentStatus?.step ? `Step ${liveAgentStatus.step}` : 'Starting up'}</span>
+                    <span>{liveAgentLog.length} step{liveAgentLog.length === 1 ? '' : 's'}</span>
+                  </div>
+                  {liveAgentLog.length > 0 ? (
+                    <div className="task-activity">
+                      {liveAgentLog.slice(-5).map((entry, j) => (
+                        <div key={j} className="task-step">
+                          <span className="task-step-mark running"><LoaderCircle size={12} className="spin" /></span>
+                          <span className="task-step-icon">{entry.tool === 'run_command' ? <Terminal size={13} /> : <FilePenLine size={13} />}</span>
+                          <span className="task-step-text">{entry.summary || agentActivityText(entry)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  {liveAgentStatus?.pendingApproval ? (
+                    <div className="approval-card">
+                      <strong>Approval needed</strong>
+                      <p>{liveAgentStatus.pendingApproval.command || liveAgentStatus.pendingApproval.detail || liveAgentStatus.pendingApproval.action}</p>
+                      <div className="approval-actions">
+                        <button type="button" onClick={() => { void fetch(agentServiceUrl('/agent/approve'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ approvalId: liveAgentStatus.pendingApproval!.approvalId, approved: true }) }) }}>Allow once</button>
+                        <button type="button" onClick={() => { void fetch(agentServiceUrl('/agent/approve'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ approvalId: liveAgentStatus.pendingApproval!.approvalId, approved: false }) }) }}>Deny</button>
+                      </div>
+                    </div>
+                  ) : null}
+                </article>
+              ) : null}
               <div ref={messagesEndRef} />
             </div>
 
@@ -2702,6 +3151,17 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                         {f.name}
                       </span>
                       <span className="file-size">{f.size ?? ''}</span>
+                      {f.type === 'file' ? (
+                        <a
+                          className="file-download"
+                          href={agentServiceUrl(`/download?workspace=${encodeURIComponent(workspace)}&path=${encodeURIComponent(f.name)}`)}
+                          download={f.name}
+                          title={`Download ${f.name}`}
+                          aria-label={`Download ${f.name}`}
+                        >
+                          <Download size={13} />
+                        </a>
+                      ) : null}
                     </li>
                   ))}
                 </ul>
@@ -2709,7 +3169,13 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
               <div className="pane-title" style={{ marginTop: 10 }}>
                 Tool call details
               </div>
-              <pre className="raw-log">{agentLog || '—'}</pre>
+              {liveAgentLog.length > 0 ? (
+                <ul className="agent-files">
+                  {liveAgentLog.slice(-8).map((entry, j) => (
+                    <li key={j}><span className="file-name">{entry.tool}</span><span className="file-size"></span><span className="helper">{entry.summary || agentActivityText(entry)}</span></li>
+                  ))}
+                </ul>
+              ) : (agentLog ? <pre className="raw-log">{agentLog}</pre> : <p className="helper">—</p>)}
               </div>}
             </aside>
           </div>
@@ -2717,131 +3183,6 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
 
         <div className="composer-dock">
           <div className="composer-dock-inner">
-            {mode === 'agent' ? (
-              <div className="agent-bar">
-                <span className={`agent-dot${isSending ? ' running' : ''}`} />
-                <div className="agent-mode-tabs" role="tablist" aria-label="Agent mode">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={agentMode === 'plan'}
-                    className={agentMode === 'plan' ? 'on' : ''}
-                    onClick={() => setAgentMode('plan')}
-                    title="Read-only investigation: lists and reads files, proposes a plan"
-                  >
-                    Plan
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={agentMode === 'build'}
-                    className={agentMode === 'build' ? 'on' : ''}
-                    onClick={() => setAgentMode('build')}
-                    title="Full tools: reads, writes files and runs commands in the workspace"
-                  >
-                    Build
-                  </button>
-                </div>
-                <span className="agent-bar-label">Workspace</span>
-                <input
-                  className="agent-workspace"
-                  placeholder="Pick a folder on this machine…"
-                  title={workspace || undefined}
-                  value={workspace}
-                  readOnly={isDesktopShell}
-                  onChange={(event) => setWorkspace(event.target.value)}
-                />
-                <button
-                  type="button"
-                  className="button button-ghost"
-                  disabled={isPickingFolder}
-                  onClick={() => void pickWorkspaceFolder()}
-                  title="Pick a folder on this machine"
-                >
-                  <FolderOpen size={14} /> {isPickingFolder ? 'Picking…' : 'Browse…'}
-                </button>
-                <span className="agent-status-text">{agentStatus || 'idle'}</span>
-                <button
-                  type="button"
-                  className="button button-danger"
-                  disabled={!isSending}
-                  onClick={() => agentAbortRef.current?.abort()}
-                >
-                  <Square size={12} /> Stop waiting
-                </button>
-              </div>
-            ) : null}
-
-            {mode === 'agent' && (
-                <details className="agent-extensions">
-                  <summary>Agent instructions, skills &amp; MCP tools</summary>
-                  <label><input type="checkbox" checked={useWorkspaceAgents} onChange={e => setUseWorkspaceAgents(e.target.checked)} /> Use workspace AGENTS.md</label>
-                  <button type="button" className="button button-ghost" disabled={!workspace.trim()} onClick={async () => {
-                    try {
-                      const response = await fetch('http://127.0.0.1:8100/agent/resources', {
-                        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({workspace})
-                      })
-                      const data = await response.json()
-                      if (!response.ok) throw new Error(data.error || 'Could not load workspace instructions.')
-                      setAgentResources(data)
-                      setExtensionNotice('Workspace instructions refreshed.')
-                    } catch (e) { setExtensionNotice(e instanceof Error ? e.message : 'Could not load workspace instructions.') }
-                  }}>Find workspace skills</button>
-                  {agentResources && <div>
-                    <p>{agentResources.agents ? 'AGENTS.md found.' : 'No root AGENTS.md found.'}</p>
-                    {agentResources.skills.map(path => <label key={path}>
-                      <input type="checkbox" checked={selectedSkills.includes(path)} onChange={e =>
-                        setSelectedSkills(prev => e.target.checked ? [...prev, path] : prev.filter(p => p !== path))} /> {path}
-                    </label>)}
-                    {!agentResources.skills.length && <p>No workspace skills found.</p>}
-                  </div>}
-                  <p>Skills are read from .agents/skills, .codex/skills or skills. Selected instructions apply to the next task.</p>
-                  <label><input type="checkbox" checked={useMcp} onChange={e => setUseMcp(e.target.checked)} /> Enable local MCP servers for Build</label>
-                  {useMcp && <>
-                    <p>Paste an MCP configuration with mcpServers, command and args. Servers run on this computer for each task. Configuration stays in this window.</p>
-                    <textarea aria-label="MCP server configuration" value={mcpConfig} onChange={e => setMcpConfig(e.target.value)} spellCheck={false} rows={5} />
-                  </>}
-
-                  <label><input type="checkbox" checked={swarmEnabled} onChange={e => setSwarmEnabled(e.target.checked)} /> Allow helper agents in Build</label>
-                  {swarmEnabled && <>
-                    <label>Helper model
-                      <select value={helperModel} onChange={e => setHelperModel(e.target.value)}>
-                        <option value="">Same as lead model</option>
-                        {getAgentModelOptions(modelOptions).map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-                      </select>
-                    </label>
-                    <p>Choose a workspace to enable delegation. The lead can delegate up to six tasks, with three helpers running at once. Helpers can edit only their assigned files. Extra model calls may incur charges.</p>
-                  </>}
-                  {extensionNotice && <p role="status">{extensionNotice}</p>}
-                </details>
-            )}
-            <div className="context-row">
-              <div
-                className={`context-meter${contextUsage.percent >= 90 ? ' danger' : contextUsage.percent >= 70 ? ' warn' : ''}`}
-                role="status"
-                title={[
-                  `${contextUsage.source === 'measured' ? 'Measured' : 'Estimated'} context usage`,
-                  `System prompt: ${formatTokenCount(contextUsage.breakdown.system)} tokens`,
-                  ...(contextUsage.breakdown.memory > 0 ? [`Memory: ${formatTokenCount(contextUsage.breakdown.memory)} tokens`] : []),
-                  `Conversation: ${formatTokenCount(contextUsage.breakdown.conversation)} tokens`,
-                  ...(contextUsage.breakdown.attachments > 0 ? [`Attachments: ${formatTokenCount(contextUsage.breakdown.attachments)} tokens`] : []),
-                  `Context window: ${formatTokenCount(contextUsage.window)} tokens · ${contextUsage.percent}% used · ${formatTokenCount(contextUsage.remaining)} left`,
-                ].join('\n')}
-              >
-                <span className="context-meter-label">Context</span>
-                <span className="context-meter-bar" aria-hidden="true">
-                  <span style={{ width: `${Math.min(100, Math.max(contextUsage.used > 0 ? 2 : 0, contextUsage.percent))}%` }} />
-                </span>
-                <span className="context-meter-value">
-                  {contextUsage.source === 'estimated' ? '~' : ''}{formatTokenCount(contextUsage.used)} / {formatTokenCount(contextUsage.window)} · {contextUsage.percent}%
-                </span>
-                {activeCompaction ? <span className="context-badge">compacted</span> : null}
-                {mode === 'agent' && agentRuns.at(-1)?.log?.some((entry) => entry.tool === 'context_compacted') ? (
-                  <span className="context-badge">compacted</span>
-                ) : null}
-              </div>
-              {contextNotice ? <span className="context-notice" role="status">{contextNotice}</span> : null}
-            </div>
             <form className="composer" onSubmit={handleSubmit}>
               <input ref={fileInputRef} type="file" className="sr-only" multiple onChange={handleAttachmentPick} />
 
@@ -2900,7 +3241,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                     <span key={attachment.id} className="attachment-chip">
                       <span>
                         <strong>{attachment.name}</strong>
-                        <small>{attachment.type || 'file'}</small>
+                        <small>{attachment.analyzing ? 'Analyzing…' : attachment.kind?.toUpperCase() || attachment.type || 'file'}</small>
                       </span>
                       <button
                         type="button"
@@ -3000,8 +3341,137 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
               </div>
             </form>
 
-            <p className={`composer-note${error ? ' error-text' : ''}`}>
-              {error ||
+            {mode === 'agent' ? (
+              <div className="agent-bar">
+                <div className="agent-bar-controls">
+                  <span className={`agent-dot${isSending ? ' running' : ''}`} />
+                  <div className="agent-mode-tabs" role="tablist" aria-label="Agent mode">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={agentMode === 'plan'}
+                      className={agentMode === 'plan' ? 'on' : ''}
+                      onClick={() => setAgentMode('plan')}
+                      title="Read-only investigation: lists and reads files, proposes a plan"
+                    >
+                      Plan
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={agentMode === 'build'}
+                      className={agentMode === 'build' ? 'on' : ''}
+                      onClick={() => setAgentMode('build')}
+                      title="Full tools: reads, writes files and runs commands in the workspace"
+                    >
+                      Build
+                    </button>
+                  </div>
+                  <span className="agent-bar-label">Workspace</span>
+                  <input
+                    className="agent-workspace"
+                    placeholder="Pick a folder on this machine…"
+                    title={workspace || undefined}
+                    value={workspace}
+                    readOnly={isDesktopShell}
+                    onChange={(event) => setWorkspace(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="button button-ghost"
+                    disabled={isPickingFolder}
+                    onClick={() => void pickWorkspaceFolder()}
+                    title="Pick a folder on this machine"
+                  >
+                    <FolderOpen size={14} /> {isPickingFolder ? 'Picking…' : 'Browse…'}
+                  </button>
+                </div>
+                <div className="agent-bar-status">
+                  <span className="agent-status-text">{agentStatus || 'idle'}</span>
+                  <button
+                    type="button"
+                    className="button button-danger"
+                    disabled={!isSending}
+                    onClick={() => agentAbortRef.current?.abort()}
+                  >
+                    <Square size={12} /> Stop waiting
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {mode === 'agent' && (
+                <details className="agent-extensions">
+                  <summary>Agent instructions, skills &amp; MCP tools</summary>
+                  <label><input type="checkbox" checked={useWorkspaceAgents} onChange={e => setUseWorkspaceAgents(e.target.checked)} /> Use workspace AGENTS.md</label>
+                  <button type="button" className="button button-ghost" disabled={!workspace.trim()} onClick={async () => {
+                    try {
+                      const response = await fetch(agentServiceUrl('/agent/resources'), {
+                        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({workspace})
+                      })
+                      const data = await response.json()
+                      if (!response.ok) throw new Error(data.error || 'Could not load workspace instructions.')
+                      setAgentResources(data)
+                      setExtensionNotice('Workspace instructions refreshed.')
+                    } catch (e) { setExtensionNotice(e instanceof Error ? e.message : 'Could not load workspace instructions.') }
+                  }}>Find workspace skills</button>
+                  {agentResources && <div>
+                    <p>{agentResources.agents ? 'AGENTS.md found.' : 'No root AGENTS.md found.'}</p>
+                    {agentResources.skills.map(path => <label key={path}>
+                      <input type="checkbox" checked={selectedSkills.includes(path)} onChange={e =>
+                        setSelectedSkills(prev => e.target.checked ? [...prev, path] : prev.filter(p => p !== path))} /> {path}
+                    </label>)}
+                    {!agentResources.skills.length && <p>No workspace skills found.</p>}
+                  </div>}
+                  <p>Skills are read from .agents/skills, .codex/skills or skills. Selected instructions apply to the next task.</p>
+                  <label><input type="checkbox" checked={useMcp} onChange={e => setUseMcp(e.target.checked)} /> Enable local MCP servers for Build</label>
+                  {useMcp && <>
+                    <p>Paste an MCP configuration with mcpServers, command and args. Servers run on this computer for each task. Configuration stays in this window.</p>
+                    <textarea aria-label="MCP server configuration" value={mcpConfig} onChange={e => setMcpConfig(e.target.value)} spellCheck={false} rows={5} />
+                  </>}
+
+                  <label><input type="checkbox" checked={swarmEnabled} onChange={e => setSwarmEnabled(e.target.checked)} /> Allow helper agents in Build</label>
+                  {swarmEnabled && <>
+                    <label>Helper model
+                      <select value={helperModel} onChange={e => setHelperModel(e.target.value)}>
+                        <option value="">Same as lead model</option>
+                        {getAgentModelOptions(modelOptions).map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
+                      </select>
+                    </label>
+                    <p>Choose a workspace to enable delegation. The lead can delegate up to six tasks, with three helpers running at once. Helpers can edit only their assigned files. Extra model calls may incur charges.</p>
+                  </>}
+                  {extensionNotice && <p role="status">{extensionNotice}</p>}
+                </details>
+            )}
+            <div className="context-row">
+              <div
+                className={`context-meter${contextUsage.percent >= 90 ? ' danger' : contextUsage.percent >= 70 ? ' warn' : ''}`}
+                role="status"
+                title={[
+                  `${contextUsage.source === 'measured' ? 'Measured' : 'Estimated'} context usage`,
+                  `System prompt: ${formatTokenCount(contextUsage.breakdown.system)} tokens`,
+                  ...(contextUsage.breakdown.memory > 0 ? [`Memory: ${formatTokenCount(contextUsage.breakdown.memory)} tokens`] : []),
+                  `Conversation: ${formatTokenCount(contextUsage.breakdown.conversation)} tokens`,
+                  ...(contextUsage.breakdown.attachments > 0 ? [`Attachments: ${formatTokenCount(contextUsage.breakdown.attachments)} tokens`] : []),
+                  `Context window: ${formatTokenCount(contextUsage.window)} tokens · ${contextUsage.percent}% used · ${formatTokenCount(contextUsage.remaining)} left`,
+                ].join('\n')}
+              >
+                <span className="context-meter-label">Context</span>
+                <span className="context-meter-bar" aria-hidden="true">
+                  <span style={{ width: `${Math.min(100, Math.max(contextUsage.used > 0 ? 2 : 0, contextUsage.percent))}%` }} />
+                </span>
+                <span className="context-meter-value">
+                  {contextUsage.source === 'estimated' ? '~' : ''}{formatTokenCount(contextUsage.used)} / {formatTokenCount(contextUsage.window)} · {contextUsage.percent}%
+                </span>
+                {activeCompaction ? <span className="context-badge">compacted</span> : null}
+                {mode === 'agent' && agentRuns.at(-1)?.log?.some((entry) => entry.tool === 'context_compacted') ? (
+                  <span className="context-badge">compacted</span>
+                ) : null}
+              </div>
+              {contextNotice ? <span className="context-notice" role="status">{contextNotice}</span> : null}
+            </div>
+            <p className={`composer-note${error ? ' error-text' : documentNotice ? ' success-text' : ''}`}>
+              {error || documentNotice ||
                 (mode === 'agent'
                   ? 'Runs locally in your workspace with the selected model and your BYOK key.'
                   : 'Enter to send · Shift+Enter for a new line')}
@@ -3038,11 +3508,17 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
             <button className="export-button" type="button" onClick={downloadTextFile} disabled={!canvasText.trim()}>
               <Download size={14} /> TXT
             </button>
-            <button className="export-button" type="button" onClick={downloadPdfFile} disabled={!canvasText.trim()}>
+            <button className="export-button" type="button" onClick={() => void exportDocument('pdf')} disabled={!canvasText.trim()}>
               <Download size={14} /> PDF
             </button>
-            <button className="export-button" type="button" onClick={downloadWordFile} disabled={!canvasText.trim()}>
+            <button className="export-button" type="button" onClick={() => void exportDocument('docx')} disabled={!canvasText.trim()}>
               <Download size={14} /> Word
+            </button>
+            <button className="export-button" type="button" onClick={() => void exportDocument('pptx')} disabled={!canvasText.trim()}>
+              <Download size={14} /> PowerPoint
+            </button>
+            <button className="export-button" type="button" onClick={() => void exportDocument('xlsx')} disabled={!canvasText.trim()}>
+              <Download size={14} /> Excel
             </button>
           </div>
         </aside>
@@ -3285,18 +3761,34 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                 ).map(([key, label]) => (
                   <div className="settings-row" key={key}>
                     <span className="settings-label">{label}</span>
-                    <input
-                      className="settings-select"
-                      type="password"
-                      autoComplete="off"
-                      placeholder={settings[key] ? '•••••••• (saved)' : 'sk-…'}
-                      defaultValue={settings[key] ?? ''}
-                      key={`${key}-${settings[key] ?? ''}`}
-                      onBlur={(event) => {
-                        const value = event.target.value.trim()
-                        if (value && value !== settings[key]) void saveSetting(key, value)
-                      }}
-                    />
+                    <div className="settings-key-field">
+                      <input
+                        className="settings-select"
+                        type="password"
+                        autoComplete="new-password"
+                        placeholder={settings[`has${key.charAt(0).toUpperCase()}${key.slice(1)}`] === 'true'
+                          ? `Saved (${settings[`${key}Masked`] ?? '••••••••'})`
+                          : 'sk-…'}
+                        defaultValue=""
+                        key={key}
+                        onBlur={(event) => {
+                          const value = event.target.value.trim()
+                          if (value) {
+                            void saveSetting(key, value)
+                            event.target.value = ''
+                          }
+                        }}
+                      />
+                      {settings[`has${key.charAt(0).toUpperCase()}${key.slice(1)}`] === 'true' ? (
+                        <button
+                          className="settings-key-clear"
+                          type="button"
+                          onClick={() => void saveSetting(key, '')}
+                        >
+                          Clear
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
                 ))}
                 <div className="settings-row">
@@ -3542,7 +4034,7 @@ async function transcribeInBrowser(blob: Blob): Promise<string | null> {
                     className="export-button"
                     onClick={async () => {
                       try {
-                        const r = await fetch('http://127.0.0.1:8100/update/check')
+                        const r = await fetch(agentServiceUrl('/update/check'))
                         const d = await r.json()
                         if (d.updateAvailable) {
                           setSettingsNotice(`Update available: v${d.latest} (you have v${d.current}). Download: ${d.url}`)

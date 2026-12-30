@@ -97,7 +97,12 @@ function getSql(): QueryFn | null {
   }
 }
 
+let freeSchemaReady = false
+let freeSchemaRetryAfter = 0
+
 export async function ensureFreeTables(): Promise<boolean> {
+  if (freeSchemaReady) return true
+  if (Date.now() < freeSchemaRetryAfter) return false
   const sql = getSql()
   if (!sql) return false
   try {
@@ -123,17 +128,22 @@ export async function ensureFreeTables(): Promise<boolean> {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
       )
     `
+    freeSchemaReady = true
     return true
   } catch {
+    freeSchemaRetryAfter = Date.now() + 30000
     return false
   }
 }
 
-/** Increment a usage bucket; returns false when `limit` is exceeded. Fails open without a DB. */
+/** Increment a usage bucket; returns false when `limit` is exceeded.
+ * Fails closed when DATABASE_URL is configured but the DB is unreachable;
+ * fails open only when no database is configured at all (local dev). */
 async function consumeBucket(bucket: string, limit: number): Promise<boolean> {
-  if (!(await ensureFreeTables())) return true
+  const dbConfigured = Boolean(process.env.DATABASE_URL?.trim())
+  if (!(await ensureFreeTables())) return !dbConfigured
   const sql = getSql()
-  if (!sql) return true
+  if (!sql) return !dbConfigured
   const rows = await sql<{ count: number }[]>`
     INSERT INTO bag_free_usage (bucket, count, updated_at)
     VALUES (${bucket}, 1, now())
@@ -158,6 +168,11 @@ export async function consumeUserQuota(userId: string): Promise<boolean> {
 
 export async function consumeGuestQuota(ip: string | null): Promise<boolean> {
   return consumeBucket(`g:${ip ?? 'anon'}:${hourBucket()}`, guestHourlyLimit())
+}
+
+/** Meter server-key endpoints (STT/TTS): separate per-caller daily buckets. */
+export async function consumeServiceQuota(scope: string, callerKey: string, limit = 20): Promise<boolean> {
+  return consumeBucket(`svc:${scope}:${callerKey}:${dayBucket()}`, limit)
 }
 
 export type IssueTokenResult = {
@@ -299,11 +314,7 @@ export async function listFreeTokens(limit = 100): Promise<AdminFreeToken[]> {
   }))
 }
 
-export function clientIpFromRequest(request: Request): string | null {
-  const forwarded = request.headers.get('x-forwarded-for')
-  if (forwarded) return forwarded.split(',')[0]?.trim() || null
-  return request.headers.get('x-real-ip')
-}
+export { clientIpFromRequest } from '@/lib/client-ip'
 
 /* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
    Usage visibility — lets each user see their own free-tier consumption.

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Bag-v2",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "identifier": "com.bag-v2.desktop",
   "build": {
     "frontendDist": "./frontend",
@@ -10,7 +10,7 @@
     "beforeBuildCommand": ""
   },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "windows": [
       {
         "label": "main",
@@ -25,15 +25,23 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https: wss:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; font-src 'self' data: https:; media-src 'self' blob: http://127.0.0.1:*; frame-ancestors 'none'",
+      "remoteDomains": [
+        "http://127.0.0.1:3002",
+        "http://localhost:3002"
+      ]
     }
   },
   "bundle": {
     "active": true,
     "targets": "nsis",
-    "icon": ["icons/icon.ico", "icons/icon.png", "icons/32x32.png"],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png",
+      "icons/32x32.png"
+    ],
     "category": "Productivity",
-    "shortDescription": "Bag-v2 AI assistant — Chat + local Agent mode",
-    "longDescription": "Bag-v2 desktop: cloud chat plus a local Agent service (127.0.0.1:8001) that builds with the user's own API keys."
+    "shortDescription": "Bag-v2 AI assistant \u2014 Chat + local Agent mode",
+    "longDescription": "Bag-v2 desktop: cloud chat plus a local Agent service (127.0.0.1:8100) that builds with the user's own API keys."
   }
 }

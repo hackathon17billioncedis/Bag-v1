@@ -23,6 +23,7 @@ build/
 memory_default.json
 node_modules
 .next
+.next-*/
 out
 dist
 coverage

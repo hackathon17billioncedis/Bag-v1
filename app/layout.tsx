@@ -1,9 +1,13 @@
 import type { Metadata } from 'next'
-import './globals.css'
+import './styles/base.css'
+import './styles/chat.css'
+import './styles/agent.css'
+import './styles/settings.css'
+import './styles/responsive.css'
 
 export const metadata: Metadata = {
-  title: 'Bag-v2 | Vercel-ready AI assistant',
-  description: 'A Next.js and TypeScript upgrade of the Bag-v2 assistant for Vercel.',
+  title: 'Bag-v2 | Chat + local Agent mode AI assistant',
+  description: 'Bag-v2: everyday AI chat with memory, voice and files, plus a local Agent that builds in a workspace folder you choose.',
   icons: {
     icon: '/Bag-v2.png',
   },

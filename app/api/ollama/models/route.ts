@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { getSessionUserFromRequest } from '@/lib/auth'
 import { getUserSettings } from '@/lib/persistence'
+import { assertAllowedOllamaBaseUrl } from '@/lib/url-guard'
 
 type OllamaTagModel = {
   name?: string
@@ -49,9 +50,13 @@ export async function GET(request: Request) {
     settings.ollamaBaseUrl?.trim() ||
     'http://127.0.0.1:11434'
   ).replace(/\/+$/, '')
+  let safeBaseUrl: string
+  try { safeBaseUrl = assertAllowedOllamaBaseUrl(baseUrl) } catch (error) {
+    return NextResponse.json({ error: error instanceof Error ? error.message : 'Invalid Ollama base URL.' }, { status: 400 })
+  }
 
   try {
-    const response = await fetch(`${baseUrl}/api/tags`, {
+    const response = await fetch(`${safeBaseUrl}/api/tags`, {
       signal: AbortSignal.timeout(4000),
       cache: 'no-store',
     })
@@ -71,7 +76,7 @@ export async function GET(request: Request) {
       tagged.map(async (model) => {
         let capabilities = stringList(model.capabilities)
         if (capabilities.length === 0) {
-          capabilities = await showCapabilities(baseUrl, model.name)
+          capabilities = await showCapabilities(safeBaseUrl, model.name)
         }
         return {
           name: model.name,

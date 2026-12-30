@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { DEFAULT_TTS_MODEL } from '@/lib/models'
 import { getSessionUserFromRequest } from '@/lib/auth'
+import { consumeServiceQuota } from '@/lib/free-access'
 
 type TTSRequest = {
   text?: string
@@ -121,6 +122,10 @@ export async function POST(request: Request) {
     )
   }
 
+  if (!(await consumeServiceQuota('tts', sessionUser.id))) {
+    return NextResponse.json({ error: 'Daily voice quota reached. Try again later.', retryAfterSeconds: 3600 }, { status: 429 })
+  }
+
   let body: TTSRequest
   try {
     body = (await request.json()) as TTSRequest
@@ -129,6 +134,9 @@ export async function POST(request: Request) {
   }
 
   const text = body.text?.trim()
+  if (text && text.length > 5000) {
+    return NextResponse.json({ error: 'Text to speak exceeds 5,000 characters.' }, { status: 413 })
+  }
   if (!text) {
     return NextResponse.json({ error: 'Please provide text to speak.' }, { status: 400 })
   }

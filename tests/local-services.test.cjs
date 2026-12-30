@@ -1,0 +1,10 @@
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs'); const path = require('node:path')
+test('local-services centralizes URLs', () => {
+  const s = fs.readFileSync(path.join(__dirname, '..', 'lib', 'local-services.ts'), 'utf8')
+  assert.ok(s.includes('agentServiceUrl'))
+  assert.ok(s.includes('DEFAULT_AGENT_SERVICE_URL'))
+  const page = fs.readFileSync(path.join(__dirname, '..', 'app', 'page.tsx'), 'utf8')
+  assert.ok(!page.includes('http://127.0.0.1:8100'), 'page must not hardcode agent URL')
+})

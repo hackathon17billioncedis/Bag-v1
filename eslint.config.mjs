@@ -11,7 +11,17 @@ const compat = new FlatCompat({
 
 const eslintConfig = [
   {
-    ignores: ['.next/**', 'next-env.d.ts', 'node_modules/**'],
+    ignores: [
+      '.next/**',
+      '.next-*/**',
+      'next-env.d.ts',
+      'node_modules/**',
+      'desktop/tauri/target/**',
+      'desktop/tauri/gen/**',
+      'data/**',
+      'tests/**',
+      '*.png',
+    ],
   },
   ...compat.extends('next/core-web-vitals', 'next/typescript'),
 ]

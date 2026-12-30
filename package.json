@@ -1,7 +1,7 @@
 {
   "name": "bag-v2",
   "private": true,
-  "version": "2.0.2",
+  "version": "2.0.3",
   "engines": {
     "node": ">=20.9.0"
   },
@@ -9,7 +9,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test:node": "node --test tests/*.test.cjs",
+    "test:python": "python -m unittest discover -s tests -p test_*.py",
+    "test": "npm run test:node && npm run test:python"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.3.0",
@@ -17,13 +20,18 @@
     "@vercel/kv": "^3.0.0",
     "crypto-js": "^4.2.0",
     "docx": "^9.6.1",
+    "exceljs": "^4.4.0",
     "jose": "^5.9.6",
     "jspdf": "^4.2.1",
+    "jspdf-autotable": "^5.0.9",
     "lucide-react": "^0.540.0",
+    "mammoth": "^1.13.1",
     "next": "^15.5.2",
     "nodemailer": "^8.0.7",
+    "pptxgenjs": "^4.0.1",
     "react": "^19.1.1",
-    "react-dom": "^19.1.1"
+    "react-dom": "^19.1.1",
+    "unpdf": "^3.1.1"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.1",

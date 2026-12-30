@@ -14,12 +14,12 @@ On Debian/Ubuntu: `sudo apt install nodejs npm python3 curl tar`
 ## Install
 
 ```bash
-tar -xzf Bag-v2-Linux-2.0.2.tar.gz
-cd Bag-v2-Linux-2.0.2
+tar -xzf Bag-v2-Linux-2.0.3.tar.gz
+cd Bag-v2-Linux-2.0.3
 ./install-linux.sh
 ```
 
-This downloads the Bag-v2 v2.0.2 source, installs dependencies, builds the
+This downloads the Bag-v2 v2.0.3 source, installs dependencies, builds the
 web app, and adds a **Bag-v2** entry to your applications menu.
 
 ## Configure

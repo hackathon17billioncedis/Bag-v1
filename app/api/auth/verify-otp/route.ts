@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import { AUTH_COOKIE_NAME, createSessionToken, deriveUserId, validateOTP } from '@/lib/auth'
+import { checkOtpVerifyRateLimit, createSessionToken, deriveUserId, setSessionCookie, validateOTP } from '@/lib/auth'
 
 type VerifyOTPRequest = {
   email?: string
@@ -22,9 +22,19 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Email and OTP are required.' }, { status: 400 })
   }
 
-  const isValid = validateOTP(email, otp)
+  const rate = await checkOtpVerifyRateLimit(email)
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: 'Too many incorrect codes. Request a new code and try again.', retryAfterSeconds: rate.retryAfterSeconds },
+      { status: 429, headers: { 'Retry-After': String(rate.retryAfterSeconds), 'Cache-Control': 'no-store' } },
+    )
+  }
+  const isValid = await validateOTP(email, otp)
   if (!isValid) {
-    return NextResponse.json({ error: 'Invalid or expired OTP.' }, { status: 401 })
+    return NextResponse.json(
+      { error: 'Invalid or expired OTP.', remainingAttempts: rate.remaining },
+      { status: 401, headers: { 'Cache-Control': 'no-store' } },
+    )
   }
 
   try {
@@ -47,14 +57,11 @@ export async function POST(request: Request) {
     }
 
     const token = await createSessionToken(user)
-    const response = NextResponse.json({ user })
-    response.cookies.set(AUTH_COOKIE_NAME, token, {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: process.env.NODE_ENV === 'production',
-      path: '/',
-      maxAge: 60 * 60 * 24 * 365 * 10,
-    })
+    const response = NextResponse.json(
+      { user },
+      { headers: { 'Cache-Control': 'no-store' } },
+    )
+    setSessionCookie(response, token)
 
     return response
   } catch (error) {

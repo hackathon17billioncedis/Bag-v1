@@ -2,12 +2,12 @@
 
 A Next.js + TypeScript AI assistant (Chat + local Agent mode), deployable on Vercel and installable as a Windows desktop app (Linux supported; macOS coming soon).
 
-**Download for end users:** https://bag-v.netlify.app (Windows installer + Linux bundle, macOS soon). Current release: **v2.0.2**.
+**Download for end users:** https://bag-v.netlify.app (Windows installer + Linux bundle, macOS soon). Current release: **v2.0.3**.
 
 ## Modes
 
 - **💬 Chat** — cloud chat in the browser/desktop. Model picker (OpenRouter + NVIDIA NIM), streaming replies, voice (dictation + TTS), file attachments, web search, canvas editor with TXT/PDF/Word export, persistent history in Neon, auto-memory in local SQLite.
-- **🤖 Agent** — local build mode, **locked until sign-in/sign-up**. The header toggle switches Chat ↔ Agent. In Agent mode, tasks run through the local agent service (`agent/agent_service.py`, `127.0.0.1:8100`) with your agentic model + BYOK key (or the Bag-v2 free token, see below): it can list/read/write files and run commands inside the workspace folder you provide, with a live tool log. Desktop/localhost only. The **Plan / Build** tabs next to the workspace picker switch between read-only investigation (`list_files`, `read_file`; proposes changes) and full edits/commands. **Browse…** opens the native folder picker. The desktop shell starts the agent service automatically if port 8100 is closed.
+- **🤖 Agent** — local build mode, **locked until sign-in/sign-up**. The header toggle switches Chat ↔ Agent. In Agent mode, tasks run through the local agent service (`agent/agent_service.py`, `127.0.0.1:8100`) with your agentic model + BYOK key (or the Bag-v2 free token, see below): it can search, read, edit, write and delete workspace files, run commands and query local Ollama models, with a structured step timeline. Desktop/localhost only. The **Plan / Build** tabs next to the composer switch between read-only investigation (`list_files`, `find_files`, `read_file`, `search_files`, `ollama_models`; proposes changes) and full edits/commands. **Browse…** opens the native folder picker. The desktop shell starts the agent service automatically if port 8100 is closed.
 - **🦙 Ollama** — Settings → Ollama lets you set the Ollama base URL (default `http://127.0.0.1:11434`), add models by name, or fetch installed models (`/api/tags`). Added models appear under **Ollama** in Chat. Models that Ollama reports as tool-capable (`capabilities` includes `tools`, via `/api/tags` or `/api/show`) are marked with an **Agent** badge in Settings and also appear in the **Agent** model picker (Plan + Build, with the same workspace/command security policy); chat-only models stay in Chat. Install from https://ollama.com, then `ollama pull llama3.2`.
 
 ## Access: accounts, guest preview & free models
@@ -34,6 +34,12 @@ Like Claude Code / Codex, the app shows how much of the model's context window i
 - **Context meter** — shown above the composer in both Chat and Agent: `Context [bar] 8.4k / 128k · 7%` with a tooltip breaking down system prompt, memory, conversation and attachments. It turns amber at 70% and red at 90%. Chat counts are estimated from the outgoing prompt; Agent counts use the provider's measured `prompt_tokens + completion_tokens` from the latest model call when available (`lib/context-usage.ts` holds per-model window sizes, Ollama defaults to 8k).
 - **Chat auto-compaction** — when the outgoing prompt reaches 80% of the window, `/api/chat` summarizes older turns into a compact summary (same model/key as the chat, 30s timeout, deterministic extractive fallback if that fails), keeps the recent tail verbatim, and continues the reply. The response carries `X-Bag-Compaction` (summary + counts); the client stores it per thread, shows a `compacted` badge and a notice (`Context compacted — N earlier messages summarized to free ~X tokens`), and sends `compactedSummary` + only the recent messages on following turns so it is not re-summarized every time. Full history remains in Neon for display/export.
 - **Agent auto-compaction** — inside the tool loop (`agent/agent_service.py`), when the running context reaches 78% of the window, older steps (including tool calls/results) are summarized and replaced in the system prompt while recent steps stay verbatim. Tool-call/tool-result pairs are never split. A `context_compacted` entry appears in the tool log, and the run response returns `usage` (last `promptTokens`/`completionTokens`/`totalTokens`, `calls`, `totalPromptTokens`) and `compactions`, which are saved with the run so the meter and `compacted` badge survive reloads.
+
+## Live Agent progress & history edit/revert
+
+- **Live task visibility** — while an Agent task runs, the timeline shows a live card with the active prompt, current stage (`Starting…`, `Thinking about the next step…`, `Running command: …`, `Writing file: …`, `Compacting context…`, `Running helper agents…`), step number, elapsed timer and the most recent steps. The local service publishes per-run state at `GET /agent/progress?runId=…` (`RUN_STATE` + `RUN_PROGRESS` in `agent/agent_service.py`), and the client polls every 800 ms until the run finishes, then clears the state.
+- **Structured task cards** (`components/agent-run-card.tsx`) — finished runs no longer dump raw tool-call rows. Each task shows a status pill (`Completed` / `Step limit` / `Stopped` / `Failed`), step count, total duration and token usage, followed by a compact vertical step timeline grouped by action (consecutive file writes collapse into `Updated N files` with expandable details). Click a step to inspect its command/result preview; long activity is truncated with **Show N more steps**.
+- **Edit & resend / revert** — hover any older Chat message for **Edit & resend** (✎) and **Revert to here** (↺); hover any Agent run for **Edit & rerun** and **Revert to here**. Editing truncates the stored thread at that point (`PATCH /api/conversations/:id` with `keepMessages` or `keepRuns`, backed by `truncateConversation` / `truncateAgentRuns` in `lib/persistence.ts`) and submits the edited prompt as a fresh turn. Reverting keeps the chosen prefix and updates the thread metadata without re-running. Guest/local-only chats still revert in the browser; signed-in threads are persisted in Neon.
 
 ## Features
 
@@ -64,14 +70,14 @@ Bag-v2/
 ```
 
 - Build the shell: `cd desktop/tauri && cargo build --release` (Rust ≥1.77; deps pinned for current stable)
-- Compile installer: `ISCC.exe packaging\Bag-v2.iss` → `Downloads\Bag-v2-Setup-2.0.2.exe`
+- Compile installer: `ISCC.exe packaging\Bag-v2.iss` → `Downloads\Bag-v2-Setup-2.0.3.exe`
 - Install services (elevated): `deployment\windows\install-services.ps1 [-AppDir <Bag-v2 path>] [-AgentDir <agent path>]` — registers `BagV2.Web` (:3002) and `BagV2.Agent` (:8100) as auto-start Windows services via NSSM, with log rotation. Uninstall: `uninstall-services.ps1` (keeps `%ProgramData%\Bag-v2` data).
 - Ports are chosen to avoid collisions: 3000 = other local apps, 3100 may be taken — Bag-v2 web uses **3002**, agent **8100**.
 - Updates: publish a GitHub release `vX.Y.Z` with the Setup exe attached; users' **Check for updates** (Settings → via agent `/update/check`) then reports the new version + download link.
 
 ## Linux
 
-End users: download `Bag-v2-Linux-2.0.2.tar.gz` from the [download page](https://bag-v.netlify.app) (or the GitHub release), extract it, and run `./install-linux.sh`. Requires Node ≥18, npm, Python 3, curl, tar. It downloads the v2.0.2 source, builds the web app into `~/.local/share/Bag-v2`, creates `.env` from `.env.example` (fill in `DATABASE_URL`, `AUTH_SECRET`, `APP_NAME=Bag-v2`, provider keys), and installs a **Bag-v2** applications-menu launcher (`run-linux.sh` starts the agent on :8100 + web on :3002 and opens the browser). See `deployment/linux/README-linux.md`.
+End users: download `Bag-v2-Linux-2.0.3.tar.gz` from the [download page](https://bag-v.netlify.app) (or the GitHub release), extract it, and run `./install-linux.sh`. Requires Node ≥18, npm, Python 3, curl, tar. It downloads the v2.0.3 source, builds the web app into `~/.local/share/Bag-v2`, creates `.env` from `.env.example` (fill in `DATABASE_URL`, `AUTH_SECRET`, `APP_NAME=Bag-v2`, provider keys), and installs a **Bag-v2** applications-menu launcher (`run-linux.sh` starts the agent on :8100 + web on :3002 and opens the browser). See `deployment/linux/README-linux.md`.
 
 ## macOS
 
@@ -124,7 +130,7 @@ Notes:
 - Gmail SMTP needs 2-Step Verification + a Google **App Password** (spaces are stripped automatically).
 - `AUTH_SECRET` signs the session cookie — required for sign-in to complete.
 - Database tables (`bag_otp`, `bag_user_password`, `bag_app_tokens`, `bag_free_usage`, `bag_feedback`, `bag_user_settings`, `deleted_at`, `is_admin`, …) are created/altered automatically on first use — no manual migration.
-- Users can override provider keys per-account in **Settings → Your API keys (BYOK)**; those take precedence over the env keys above for that user's chats/agent runs. BYOK usage is never quota-limited; the free daily quota applies only when a request falls back to the server key.
+- Users can override provider keys per-account in **Settings → Your API keys (BYOK)**; those take precedence over the env keys above for that user's chats/agent runs. BYOK usage is never quota-limited; the free daily quota applies only when a request falls back to the server key. Saved BYOK keys are AES-256-GCM encrypted in Neon using `AUTH_SECRET`, never returned to the browser, and passed to the local Agent service only as a 5-minute, single-use handle redeemed server-side via `/api/agent/resolve-key` (optionally guarded by `BAGV2_AGENT_TOKEN`).
 - The server `OPENROUTER_API_KEY` is never sent to clients. Signed-in users receive a personal Bag-v2 token (hashed in Neon) and guests a temporary Llama-3.1-8B-only token; both are validated server-side together with model allowlists and quotas (see Access above).
 
 ## Run locally
@@ -168,7 +174,7 @@ Vercel detects Next.js automatically. Set the env vars above in the project sett
 - `lib/memory-store.ts` — SQLite-backed memory store (`getUserMemory`, `appendMemoryNote`, `updateMemoryItem`, `deleteMemoryItem`) + one-time import of legacy Neon memories.
 - `lib/context-usage.ts` — token estimation, per-model context windows, usage meter maths and compaction helpers (split/encode/decode/fallback summary).
 - `app/api/free-usage/route.ts` — per-user / per-guest free-tier usage summary (used, limit, remaining, reset time).
-- `agent/agent_service.py` — local tool loop (`list_files`, `read_file`, `write_file`, `run_command`) against the user's provider/key/model; workspace confinement + command policy (see **Agent Build security**); `GET /health`, `/version`, `/update/check`.
+- `agent/agent_service.py` — local tool loop (`list_files`, `find_files`, `read_file`, `search_files`, `write_file`, `edit_file`, `delete_file`, `run_command`, `ollama_models`) against the user's provider/key/model; workspace confinement + command policy (see **Agent Build security**); `GET /health`, `/version`, `/update/check`, `/agent/progress`.
 
 ## Agent models and extensions
 
@@ -197,16 +203,70 @@ The current integration supports local stdio servers using the MCP initializatio
 
 Agent **Build** executes tools without asking for approval on every action (Plan mode is read-only). Because of that, the local agent service (`agent/agent_service.py`) enforces workspace isolation and a command policy on every tool call — the same idea as Codex/Claude Code style sandboxed workspaces:
 
-- **Workspace confinement** — `list_files`, `read_file`, `write_file` and the `/files` listing endpoint only accept paths relative to the chosen workspace. Absolute paths, `..` traversal, `~`, drive/UNC paths and symlinks that resolve outside the workspace are rejected. Direct writes inside `.git/` are blocked. `/agent/run` requires an existing workspace folder.
+- **Workspace confinement** — every file tool (`list_files`, `find_files`, `read_file`, `search_files`, `write_file`, `edit_file`, `delete_file`) and the `/files` listing endpoint only accept paths relative to the chosen workspace. Absolute paths, `..` traversal, `~`, drive/UNC paths and symlinks that resolve outside the workspace are rejected. Direct writes/deletes inside `.git/` are blocked, `delete_file` removes single regular files only, and file reads/writes are capped at 500 KB. `/agent/run` requires an existing workspace folder.
 - **Command policy for `run_command`** — before a shell command runs it is checked for: privilege escalation (`sudo`, `runas`, `psexec`, `-Verb RunAs`), power/disk/boot commands (`shutdown`, `format`, `diskpart`, `bcdedit`), registry/service/account changes (`reg add`, `sc`, `net user`, `netsh`, `schtasks`, `wmic`, `takeown`), process termination (`taskkill`, `pkill`), download-and-execute / encoded payloads (`curl … | sh`, `Invoke-Expression`, `iex`, `-EncodedCommand`, `DownloadString`), reverse shells (`nc -e`, `/dev/tcp/`), credential theft (`.ssh`, `.aws`, `id_rsa`, `wallet.dat`, `lsass`, `/etc/shadow`, `%USERPROFILE%`, `$env:`), wildcard/root deletions (`rm -rf *`, `rm -rf /`, `del /s /q …`), and any argument referencing a path outside the workspace. Rejections are returned to the model and shown in the tool log as `blocked by workspace security policy: …`.
 - **Scrubbed child environment** — commands and MCP stdio servers do not inherit API keys, tokens, passwords, `DATABASE_URL` or SMTP/Resend secrets (`OPENROUTER_API_KEY`, `AUTH_SECRET`, etc. are stripped).
-- **Helper agents** — already limited to reading the workspace and writing only their explicitly assigned files; they cannot run commands, MCP tools or delegate.
+- **Helper agents** — limited to reading/searching the workspace and writing only their explicitly assigned files; they cannot run commands, MCP tools or delegate.
+- **Local HTTP boundary** — the agent service only allows CORS from the local Bag-v2 web origins (`http://127.0.0.1:3002`, `http://localhost:3002`, `http://127.0.0.1:3100`, and the Tauri origins), requires `Content-Type: application/json` with an 8 MB body cap, sends `X-Content-Type-Options: nosniff` + `Cache-Control: no-store`, and can require a shared secret via `BAGV2_AGENT_TOKEN` (sent as `X-Bagv2-Token`). Set `BAGV2_ALLOWED_ORIGINS` to add extra origins. A web page from another origin cannot drive the local agent.
 - **Scope note** — this is layered, cross-platform defence in depth for a local desktop agent, not an OS-level container sandbox. Point the agent at project folders you are comfortable letting it edit and run commands in; MCP servers you configure are launched as local processes with the workspace as their working directory.
 
-Tests: `tests/test_agent_security.py` covers path traversal, symlink escape, blocked/allowed command patterns, env scrubbing and the `/files` + `/agent/run` validation.
+Tests: `tests/test_agent_security.py` covers path traversal, symlink escape, blocked/allowed command patterns, env scrubbing and the `/files` + `/agent/run` validation; `tests/test_agent_tools.py` covers the expanded tool schemas, search/find/edit/delete behavior, plan-mode restrictions and relative path summaries.
+
+## Agent tools
+
+Local Ollama models and cloud models share the same structured toolset (small local models benefit from targeted tools that require fewer output tokens):
+
+| Tool | Mode | Purpose |
+| --- | --- | --- |
+| `list_files` | Plan + Build | List a workspace-relative directory |
+| `find_files` | Plan + Build | Glob for files (`**/*.js`, `src/*.tsx`) |
+| `read_file` | Plan + Build | Read a text file, optionally by `startLine`/`endLine` |
+| `search_files` | Plan + Build | Regex/plain-text search with `path`, `glob` and line numbers |
+| `analyze_file` | Plan + Build | Extract structured text from PDF, Word, Excel, PowerPoint, CSV or text files |
+| `ollama_models` | Plan + Build | List installed local Ollama models and capabilities (localhost only) |
+| `write_file` | Build | Create or overwrite a file |
+| `edit_file` | Build | Exact find-and-replace in an existing file (must match once) |
+| `delete_file` | Build | Delete a single workspace file |
+| `create_document` | Build | Generate a formatted PDF, Word, PowerPoint or Excel file from a structured spec |
+| `run_command` | Build | Run a screened shell command in the workspace |
+
+Helpers additionally get `find_files`, `search_files`, `analyze_file`, `edit_file` and `delete_file` within their assigned files, and MCP servers can contribute tools in Build mode.
+
+## Documents: generation & analysis
+
+A shared document engine (`lib/documents/engine.cjs`, invoked by Next.js routes and by the local agent via `agent/doc_engine.cjs`) produces real, styled office files and parses uploaded ones:
+
+- **Structured generation** — `create_document` (Agent) and `/api/documents/generate` (Chat/Canvas) accept a JSON spec with `title`, `subtitle`, `author`, `theme`, and format-specific `sections` (PDF/Word), `slides` (PowerPoint) or `sheets` (Excel). Markdown text is also parsed into headings, bullets, code blocks and tables automatically.
+  - **PDF** — branded cover band, accent headings, bullets, styled tables, page numbers and footer (`jspdf` + `jspdf-autotable`).
+  - **Word** — title/subtitle/heading styles, bullets, shaded table headers, page-number footer (`docx`).
+  - **PowerPoint** — 16:9 master, cover slide, consistent theme, bullet/table slides, speaker notes and slide numbers (`pptxgenjs`).
+  - **Excel** — named sheets, styled header row, auto-filter, frozen header, alternating rows, number formatting and formulas (`exceljs`).
+- **Agent downloads** — generated files appear in the workspace file list with a download button backed by the workspace-confined `GET /download` endpoint on `127.0.0.1:8100`.
+- **File analysis** — Chat attachments (PDF, DOCX, XLSX, PPTX, CSV, images, text/code) are parsed by `POST /api/documents/analyze` before being added to the prompt; the Agent can inspect any workspace file with `analyze_file` (15 MB cap). Extracted text is truncated to keep context bounded.
+- **Canvas exports** — structured TXT, PDF, Word, PowerPoint and Excel exports of the current reply/canvas text. Asking Chat to "create a PDF / PowerPoint / Word / Excel…" also automatically generates a downloadable file from the reply.
 
 ## Helper agents
 
 In Agent mode, select a workspace and open **Agent instructions, skills & MCP tools**. Enable **Allow helper agents in Build** and optionally choose a different helper model. The lead can delegate when it needs help or when work can be split.
 
 A delegation can run up to three helpers concurrently, with six helper tasks per run. Each helper gets its own conversation and may read workspace files and edit its explicitly assigned files. Helpers cannot run commands, call MCP tools or delegate further. The lead reviews the results and can run checks. Activity appears in the live tool log and is saved with the Agent conversation. Additional model calls may incur charges. Plan mode does not delegate.
+
+
+## Tests & CI
+
+```bash
+npm test            # node --test tests/*.test.cjs + python unittest discover
+npm run test:node   # node tests only
+npm run test:python # python tests only
+npm run lint
+npx tsc --noEmit
+npm run build
+```
+
+CI (`.github/workflows/ci.yml`) runs lint, typecheck, both test suites and the production build on every push/PR.
+
+`npm audit fix` (non-breaking) was applied; 9 findings remain (2 moderate, 7 high in transitive deps such as `exceljs`/`uuid`) that require breaking upgrades — tracked under Phase 9 of `dev.md`, not forced.
+
+## Hardening phases 1–15 (see dev.md)
+
+All 15 phases from the 2026-12-29 audit are implemented: local-agent lockdown, BYOK key encryption, OTP/session hardening, proxy-IP handling, document endpoint auth/quotas/magic-byte checks, Ollama SSRF guard, STT/TTS/free-chat metering, test scripts + CI, CSS split into `app/styles/*` + `hooks/use-free-usage.ts` extraction, central `lib/local-services.ts` URLs, structured tool-call details, strict Tauri CSP (`withGlobalTauri: false`), optional Agent command approval gate (`requireApproval`, `/agent/approve`) with run concurrency/time limits, and reliability fixes (fail-closed quotas, cached schema init, bounded run-progress maps).

@@ -10,8 +10,51 @@ export type SessionUser = {
 }
 
 export const AUTH_COOKIE_NAME = 'bag-v1-session'
+export const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 const SESSION_ISSUER = 'bag-v1'
 const SESSION_AUDIENCE = 'bag-v1-web'
+
+type CookieResponse = {
+  cookies: {
+    set: (
+      name: string,
+      value: string,
+      options: {
+        httpOnly: boolean
+        sameSite: 'lax'
+        secure: boolean
+        path: string
+        maxAge: number
+      },
+    ) => unknown
+  }
+}
+
+function secureCookie(): boolean {
+  const configured = process.env.SITE_URL || process.env.APP_URL || ''
+  if (configured) return /^https:\/\//i.test(configured)
+  return process.env.NODE_ENV === 'production'
+}
+
+export function setSessionCookie(response: CookieResponse, token: string): void {
+  response.cookies.set(AUTH_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: secureCookie(),
+    path: '/',
+    maxAge: SESSION_MAX_AGE_SECONDS,
+  })
+}
+
+export function clearSessionCookie(response: CookieResponse): void {
+  response.cookies.set(AUTH_COOKIE_NAME, '', {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: secureCookie(),
+    path: '/',
+    maxAge: 0,
+  })
+}
 
 function getAuthSecret() {
   const secret = process.env.AUTH_SECRET
@@ -50,17 +93,97 @@ export function getSessionCookieValue(cookieHeader: string | null) {
 }
 
 export async function createSessionToken(user: SessionUser) {
+  const version = await getSessionVersion(user.id)
   return new SignJWT({
     email: user.email,
     name: user.name,
     picture: user.picture,
+    jti: crypto.randomUUID(),
+    ver: version,
   })
     .setProtectedHeader({ alg: 'HS256' })
     .setIssuer(SESSION_ISSUER)
     .setAudience(SESSION_AUDIENCE)
     .setSubject(user.id)
     .setIssuedAt()
+    .setExpirationTime(`${SESSION_MAX_AGE_SECONDS}s`)
     .sign(new TextEncoder().encode(getAuthSecret()))
+}
+
+async function ensureSessionTables(): Promise<boolean> {
+  const sql = await getSql()
+  if (!sql) return false
+  try {
+    await sql`
+      CREATE TABLE IF NOT EXISTS bag_session_revoked (
+        jti TEXT PRIMARY KEY,
+        revoked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `
+    await sql`
+      CREATE TABLE IF NOT EXISTS bag_session_version (
+        user_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function getSessionVersion(userId: string): Promise<number> {
+  const sql = await getSql()
+  if (!sql) return 1
+  try {
+    await ensureSessionTables()
+    const rows = await sql<{ version: string | number }[]>`
+      SELECT version FROM bag_session_version WHERE user_id = ${userId}
+    `
+    return Number(rows[0]?.version ?? 1)
+  } catch {
+    return 1
+  }
+}
+
+async function verifyJwt(token: string) {
+  return jwtVerify(token, new TextEncoder().encode(getAuthSecret()), {
+    issuer: SESSION_ISSUER,
+    audience: SESSION_AUDIENCE,
+  })
+}
+
+export async function revokeSessionToken(token: string): Promise<void> {
+  const sql = await getSql()
+  if (!sql || !token) return
+  try {
+    const { payload } = await verifyJwt(token)
+    if (!payload.jti) return
+    await ensureSessionTables()
+    await sql`
+      INSERT INTO bag_session_revoked (jti) VALUES (${String(payload.jti)})
+      ON CONFLICT (jti) DO NOTHING
+    `
+  } catch {
+    // Invalid or expired token: nothing to revoke.
+  }
+}
+
+export async function revokeAllUserSessions(userId: string): Promise<void> {
+  const sql = await getSql()
+  if (!sql) return
+  try {
+    await ensureSessionTables()
+    await sql`
+      INSERT INTO bag_session_version (user_id, version, updated_at)
+      VALUES (${userId}, 2, now())
+      ON CONFLICT (user_id)
+      DO UPDATE SET version = bag_session_version.version + 1, updated_at = now()
+    `
+  } catch {
+    // Ignore revocation errors; logout still clears the browser cookie.
+  }
 }
 
 /** Deterministic user id per email so history survives every sign-in method. */
@@ -166,54 +289,90 @@ export async function hasUserPassword(email: string): Promise<boolean> {
  * rate table. Increments on every call; returns false once the hourly
  * cap is exceeded. Fails open when no database is configured.
  */
-export async function checkPasswordRateLimit(
-  email: string,
-  ip: string | null,
-  prefix = 'pw-login',
-): Promise<boolean> {
+export async function consumeRateLimitKey(key: string, max: number, windowMs: number): Promise<{
+  allowed: boolean
+  remaining: number
+  resetAt: Date
+  retryAfterSeconds: number
+}> {
+  const fallback = {
+    allowed: true,
+    remaining: max,
+    resetAt: new Date(Date.now() + windowMs),
+    retryAfterSeconds: 0,
+  }
   await ensureAuthTables()
   const sql = await getSql()
-  if (!sql) {
-    return true
-  }
-  const key = `${prefix}:${email.trim().toLowerCase()}:${ip ?? 'anon'}`
-  const max = prefix === 'pw-signup' ? 5 : 10
-  const windowMs = 60 * 60000
+  if (!sql) return fallback
+
   const now = new Date()
   const windowStart = new Date(now.getTime() - windowMs)
-
-  await sql`
-    DELETE FROM bag_otp_rate WHERE window_start < ${windowStart.toISOString()}
-  `
   const rows = await sql<{ count: string; window_start: Date }[]>`
     SELECT count, window_start FROM bag_otp_rate WHERE key = ${key}
   `
   const record = rows[0]
   const inWindow = record && record.window_start >= windowStart
-  if (inWindow && Number(record.count ?? 0) >= max) {
-    return false
-  }
+
   if (!inWindow) {
+    await sql`
+      DELETE FROM bag_otp_rate WHERE key = ${key} AND window_start < ${windowStart.toISOString()}
+    `
     await sql`
       INSERT INTO bag_otp_rate (key, count, window_start, updated_at)
       VALUES (${key}, 1, ${now.toISOString()}, ${now.toISOString()})
       ON CONFLICT (key)
       DO UPDATE SET count = 1, window_start = ${now.toISOString()}, updated_at = ${now.toISOString()}
     `
-  } else {
-    await sql`
-      UPDATE bag_otp_rate SET count = count + 1, updated_at = ${now.toISOString()} WHERE key = ${key}
-    `
+    if (Math.random() < 0.01) {
+      const stale = new Date(now.getTime() - 24 * 60 * 60000).toISOString()
+      await sql`DELETE FROM bag_otp_rate WHERE window_start < ${stale}`.catch(() => undefined)
+    }
+    return { allowed: true, remaining: max - 1, resetAt: new Date(now.getTime() + windowMs), retryAfterSeconds: 0 }
   }
-  return true
+
+  const count = Number(record.count ?? 0)
+  if (count >= max) {
+    const resetAt = new Date(record.window_start.getTime() + windowMs)
+    return {
+      allowed: false,
+      remaining: 0,
+      resetAt,
+      retryAfterSeconds: Math.max(1, Math.ceil((resetAt.getTime() - now.getTime()) / 1000)),
+    }
+  }
+
+  await sql`
+    UPDATE bag_otp_rate SET count = count + 1, updated_at = ${now.toISOString()} WHERE key = ${key}
+  `
+  return {
+    allowed: true,
+    remaining: max - count - 1,
+    resetAt: new Date(record.window_start.getTime() + windowMs),
+    retryAfterSeconds: 0,
+  }
+}
+
+export async function checkPasswordRateLimit(
+  email: string,
+  ip: string | null,
+  prefix = 'pw-login',
+): Promise<boolean> {
+  const key = `${prefix}:${email.trim().toLowerCase()}:${ip ?? 'anon'}`
+  const max = prefix === 'pw-signup' ? 5 : 10
+  const result = await consumeRateLimitKey(key, max, 60 * 60000)
+  return result.allowed
 }
 
 export function generateOTP(): string {
   return crypto.randomInt(100000, 999999).toString()
 }
 
-export function hashOTP(otp: string): string {
-  return crypto.createHash('sha256').update(otp).digest('hex')
+export function hashOTP(otp: string, email = ''): string {
+  const secret = process.env.AUTH_SECRET?.trim() || process.env.SETTINGS_ENCRYPTION_KEY?.trim() || 'bag-v2-local-otp-key'
+  return crypto
+    .createHmac('sha256', crypto.createHash('sha256').update(`bag-v2:otp:${secret}`).digest())
+    .update(`${email.trim().toLowerCase()}:${otp}`)
+    .digest('hex')
 }
 
 type QueryFn = <TResult = Record<string, unknown>[]>(
@@ -245,7 +404,16 @@ async function getSql(): Promise<QueryFn | null> {
  * Ensure OTP and rate-limit tables exist. Idempotent — safe to call on every
  * cold start of a serverless function.
  */
-export async function ensureAuthTables(): Promise<boolean> {
+let authSchemaReady: Promise<boolean> | null = null
+
+export function ensureAuthTables(): Promise<boolean> {
+  if (!authSchemaReady) {
+    authSchemaReady = initializeAuthTables().then((ready) => { if (!ready) authSchemaReady = null; return ready })
+  }
+  return authSchemaReady
+}
+
+async function initializeAuthTables(): Promise<boolean> {
   const sql = await getSql()
   if (!sql) {
     return false
@@ -329,13 +497,38 @@ export async function validateOTP(email: string, otp: string): Promise<boolean> 
     return false
   }
 
-  const isValid = record.hashed_otp === hashOTP(otp)
+  const isValid = record.hashed_otp === hashOTP(otp, email)
 
   if (isValid) {
     await sql`DELETE FROM bag_otp WHERE email = ${email.toLowerCase()}`
+    await clearOtpVerifyRateLimit(email)
   }
 
   return isValid
+}
+
+const OTP_VERIFY_MAX_ATTEMPTS = 5
+
+export async function checkOtpVerifyRateLimit(email: string): Promise<{
+  allowed: boolean
+  remaining: number
+  retryAfterSeconds: number
+}> {
+  // Keyed by email only so rotating IPs cannot brute-force one account's code.
+  const key = `otp-verify:${email.trim().toLowerCase()}`
+  const result = await consumeRateLimitKey(key, OTP_VERIFY_MAX_ATTEMPTS, OTP_TTL_MINUTES * 60000)
+  return {
+    allowed: result.allowed,
+    remaining: result.remaining,
+    retryAfterSeconds: result.retryAfterSeconds,
+  }
+}
+
+export async function clearOtpVerifyRateLimit(email: string): Promise<void> {
+  const sql = await getSql()
+  if (!sql) return
+  const key = `otp-verify:${email.trim().toLowerCase()}`
+  await sql`DELETE FROM bag_otp_rate WHERE key = ${key}`.catch(() => undefined)
 }
 
 /**
@@ -347,54 +540,12 @@ export async function checkOtpRateLimit(email: string, ip: string | null): Promi
   remaining: number
   resetAt: Date
 }> {
-  await ensureAuthTables()
-  const sql = await getSql()
-  if (!sql) {
-    // If DB is unavailable, fail open but still record nothing
-    return { allowed: true, remaining: OTP_RATE_LIMIT_MAX, resetAt: new Date(Date.now() + OTP_RATE_LIMIT_WINDOW_MINUTES * 60000) }
-  }
-
-  const key = rateLimitKey(email, ip)
-  const now = new Date()
-  const windowStart = new Date(now.getTime() - OTP_RATE_LIMIT_WINDOW_MINUTES * 60000)
-
-  // Clean old windows
-  await sql`
-    DELETE FROM bag_otp_rate WHERE window_start < ${windowStart.toISOString()}
-  `
-
-  const rows = await sql<{ count: string; window_start: Date }[]>`
-    SELECT count, window_start
-    FROM bag_otp_rate
-    WHERE key = ${key}
-  `
-
-  const record = rows[0]
-  const inWindow = record && record.window_start >= windowStart
-
-  if (!inWindow) {
-    // Start a new window
-    await sql`
-      INSERT INTO bag_otp_rate (key, count, window_start, updated_at)
-      VALUES (${key}, 1, ${now.toISOString()}, ${now.toISOString()})
-      ON CONFLICT (key)
-      DO UPDATE SET count = 1, window_start = ${now.toISOString()}, updated_at = ${now.toISOString()}
-    `
-    return { allowed: true, remaining: OTP_RATE_LIMIT_MAX - 1, resetAt: new Date(now.getTime() + OTP_RATE_LIMIT_WINDOW_MINUTES * 60000) }
-  }
-
-  const count = Number(record.count ?? 0)
-  if (count >= OTP_RATE_LIMIT_MAX) {
-    return { allowed: false, remaining: 0, resetAt: new Date(record.window_start.getTime() + OTP_RATE_LIMIT_WINDOW_MINUTES * 60000) }
-  }
-
-  await sql`
-    UPDATE bag_otp_rate
-    SET count = count + 1, updated_at = ${now.toISOString()}
-    WHERE key = ${key}
-  `
-
-  return { allowed: true, remaining: OTP_RATE_LIMIT_MAX - count - 1, resetAt: new Date(record.window_start.getTime() + OTP_RATE_LIMIT_WINDOW_MINUTES * 60000) }
+  const result = await consumeRateLimitKey(
+    rateLimitKey(email, ip),
+    OTP_RATE_LIMIT_MAX,
+    OTP_RATE_LIMIT_WINDOW_MINUTES * 60000,
+  )
+  return { allowed: result.allowed, remaining: result.remaining, resetAt: result.resetAt }
 }
 
 /**
@@ -437,10 +588,7 @@ export async function getSessionUserFromRequest(request: Request) {
   }
 
   try {
-    const { payload } = await jwtVerify(token, new TextEncoder().encode(getAuthSecret()), {
-      issuer: SESSION_ISSUER,
-      audience: SESSION_AUDIENCE,
-    })
+    const { payload } = await verifyJwt(token)
 
     const id = typeof payload.sub === 'string' ? payload.sub : ''
     const email = typeof payload.email === 'string' ? payload.email : ''
@@ -449,6 +597,22 @@ export async function getSessionUserFromRequest(request: Request) {
 
     if (!id || !email) {
       return null
+    }
+
+    const sql = await getSql()
+    if (sql) {
+      await ensureSessionTables()
+      if (payload.jti) {
+        const revoked = await sql<{ jti: string }[]>`
+          SELECT jti FROM bag_session_revoked WHERE jti = ${String(payload.jti)} LIMIT 1
+        `
+        if (revoked.length > 0) return null
+      }
+      const versionRows = await sql<{ version: string | number }[]>`
+        SELECT version FROM bag_session_version WHERE user_id = ${id}
+      `
+      const currentVersion = Number(versionRows[0]?.version ?? 1)
+      if (payload.ver !== undefined && Number(payload.ver) !== currentVersion) return null
     }
 
     return { id, email, name, picture }

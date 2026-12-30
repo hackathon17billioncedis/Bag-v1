@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import { DEFAULT_MODEL, MODEL_OPTIONS, SYSTEM_PROMPT, normalizeModelId } from '@/lib/models'
+import { assertAllowedOllamaBaseUrl } from '@/lib/url-guard'
 import { NVIDIA_BASE_URL, isNvidiaChatModel } from '@/lib/nvidia'
 import { appendConversationEntry, appendMemoryNote, getUserSettings, getUserMemory, getRelevantChatHistory } from '@/lib/persistence'
 import { extractMemory, memoryContext } from '@/lib/memory-context'
@@ -156,6 +157,8 @@ export async function POST(request: Request) {
   const isOllama = effectiveModel.startsWith('ollama:')
   const ollamaModel = isOllama ? effectiveModel.slice('ollama:'.length) : ''
   const ollamaBaseUrl = (userSettings.ollamaBaseUrl?.trim() || 'http://127.0.0.1:11434').replace(/\/+$/, '')
+  let safeOllamaBaseUrl = ollamaBaseUrl
+  try { safeOllamaBaseUrl = assertAllowedOllamaBaseUrl(ollamaBaseUrl) } catch { return NextResponse.json({ error: 'Ollama base URL must be a loopback address.' }, { status: 400 }) }
   const isNvidia = isNvidiaChatModel(effectiveModel)
   const useOpenAI =
     !isNvidia &&
@@ -234,7 +237,7 @@ export async function POST(request: Request) {
   const appName = process.env.APP_NAME ?? 'Bag-v2'
 
   const apiUrl = isOllama
-    ? `${ollamaBaseUrl}/v1/chat/completions`
+    ? `${safeOllamaBaseUrl}/v1/chat/completions`
     : isNvidia
     ? `${NVIDIA_BASE_URL}/chat/completions`
     : useOpenAI

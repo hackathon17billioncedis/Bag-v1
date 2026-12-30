@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import nodemailer from 'nodemailer'
 import { generateOTP, hashOTP, storeOTP, checkOtpRateLimit, checkOtpResendCooldown } from '@/lib/auth'
+import { clientIpFromRequest } from '@/lib/client-ip'
 
 type SendOTPRequest = {
   email?: string
@@ -96,9 +97,8 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Invalid email format.' }, { status: 400 })
   }
 
-  // Rate limit per email + IP
-  const forwardedFor = request.headers.get('x-forwarded-for')
-  const ip = forwardedFor ? forwardedFor.split(',')[0].trim() : null
+  // Rate limit per email + IP (forwarded headers only honored behind a trusted proxy)
+  const ip = clientIpFromRequest(request)
 
   const rateLimit = await checkOtpRateLimit(email, ip)
   if (!rateLimit.allowed) {
@@ -125,7 +125,7 @@ export async function POST(request: Request) {
 
   try {
     const otp = generateOTP()
-    const hashedOtp = hashOTP(otp)
+    const hashedOtp = hashOTP(otp, email)
 
     await sendWithRetry(email, otp)
 

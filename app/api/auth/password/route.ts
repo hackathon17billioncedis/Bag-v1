@@ -1,11 +1,12 @@
 import { NextResponse } from 'next/server'
 import {
-  AUTH_COOKIE_NAME,
   checkPasswordRateLimit,
   createSessionToken,
   deriveUserId,
   getSessionUserFromRequest,
   hasUserPassword,
+  revokeAllUserSessions,
+  setSessionCookie,
   setUserPassword,
   verifyUserPassword,
 } from '@/lib/auth'
@@ -25,16 +26,6 @@ function clientIp(request: Request): string | null {
     return forwarded.split(',')[0]?.trim() || null
   }
   return request.headers.get('x-real-ip')
-}
-
-function setSessionCookie(response: NextResponse, token: string) {
-  response.cookies.set(AUTH_COOKIE_NAME, token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
-    path: '/',
-    maxAge: 60 * 60 * 24 * 365 * 10,
-  })
 }
 
 export async function POST(request: Request) {
@@ -68,7 +59,13 @@ export async function POST(request: Request) {
     }
     try {
       await setUserPassword(sessionUser.email, password)
-      return NextResponse.json({ ok: true, email: sessionUser.email })
+      await revokeAllUserSessions(sessionUser.id)
+      const response = NextResponse.json(
+        { ok: true, email: sessionUser.email },
+        { headers: { 'Cache-Control': 'no-store' } },
+      )
+      setSessionCookie(response, await createSessionToken(sessionUser))
+      return response
     } catch (error) {
       return NextResponse.json(
         { error: error instanceof Error ? error.message : 'Could not save password.' },

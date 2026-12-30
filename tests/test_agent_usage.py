@@ -3,6 +3,7 @@ import pathlib
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -125,7 +126,7 @@ class OllamaAgentTests(unittest.TestCase):
             thread = threading.Thread(target=server.handle_request)
             thread.start()
             try:
-                body = json.dumps({"provider": "ollama", "model": "llama3.2:latest",
+                body = json.dumps({"provider": "ollama", "model": "ollama:llama3.2:latest",
                     "prompt": "Say hi", "workspace": folder,
                     "baseUrl": "http://127.0.0.1:11434"}).encode()
                 request = urllib.request.Request("http://127.0.0.1:%d/agent/run" % server.server_port,
@@ -140,3 +141,54 @@ class OllamaAgentTests(unittest.TestCase):
         self.assertEqual(seen[0][1], "")
         self.assertEqual(seen[0][2], "llama3.2:latest")
         self.assertEqual(seen[0][3], "http://127.0.0.1:11434")
+
+
+class LiveAgentProgressTests(unittest.TestCase):
+    def test_progress_reports_active_stage_and_clears_after_run(self):
+        started = threading.Event()
+        release = threading.Event()
+        seen_states = []
+
+        def fake_model(provider, key, model, messages, **kwargs):
+            if any(m.get("role") == "tool" for m in messages):
+                return {"choices": [{"message": {"role": "assistant", "content": "Finished"}}]}
+            started.set()
+            release.wait(timeout=5)
+            return {"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "list_files", "arguments": "{}"}}
+            ]}}]}
+
+        with tempfile.TemporaryDirectory() as folder, patch("agent_service.call_model", side_effect=fake_model):
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            server_thread.start()
+            base = "http://127.0.0.1:%d" % server.server_port
+            run_id = "progress-test-run"
+            body = json.dumps({"provider": "openrouter", "apiKey": "test", "model": "test",
+                "prompt": "Inspect workspace", "workspace": folder, "runId": run_id}).encode()
+            request = urllib.request.Request(base + "/agent/run", data=body,
+                headers={"Content-Type": "application/json"})
+            worker = threading.Thread(target=lambda: urllib.request.urlopen(request, timeout=15).read())
+            worker.start()
+            try:
+                self.assertTrue(started.wait(timeout=5))
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    with urllib.request.urlopen(base + "/agent/progress?runId=" + run_id, timeout=5) as response:
+                        state = json.load(response)
+                    seen_states.append(state)
+                    if state.get("stage") == "thinking" and state.get("step") == 1:
+                        break
+                    time.sleep(0.02)
+                release.set()
+                worker.join(timeout=10)
+                with urllib.request.urlopen(base + "/agent/progress?runId=" + run_id, timeout=5) as response:
+                    final = json.load(response)
+            finally:
+                release.set()
+                server.shutdown()
+                server.server_close()
+        self.assertTrue(any(s.get("active") and s.get("stage") == "thinking" for s in seen_states))
+        self.assertFalse(final.get("active"))
+        self.assertEqual(final.get("log"), [])
